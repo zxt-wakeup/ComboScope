@@ -1,0 +1,9 @@
+langgraph
+numpy
+pandas
+pydantic
+pyyaml
+requests
+
+[dev]
+pytest

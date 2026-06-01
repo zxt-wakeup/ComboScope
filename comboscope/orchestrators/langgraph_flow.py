@@ -1,0 +1,1265 @@
+from __future__ import annotations
+
+import json
+import csv
+import re
+from pathlib import Path
+from typing import Any, TypedDict
+
+import yaml
+from langgraph.graph import END, START, StateGraph
+
+from comboscope.agents.evaluation_hypothesis_agent import (
+    generate_experiment_plan,
+    generate_feature_hypothesis,
+    generate_real_experiment_plan,
+    generate_real_feature_hypothesis,
+    write_agent1_program,
+    write_analysis_report,
+    write_yaml,
+)
+from comboscope.agents.report_agent import write_experiment_review
+from comboscope.core.compare import compare_metrics
+from comboscope.core.experiment_plan import apply_experiment_plan, write_review
+from comboscope.core.real_experiment_runner import run_real_experiment
+from comboscope.core.experiment_runner import run_experiment
+from comboscope.core.reports import build_final_report_context, write_final_report_context
+from comboscope.core.rollback import rollback_change
+from comboscope.runtime.artifact_adapter import metrics_csv_to_json, read_csv_records, summarize_badcases, write_json
+from comboscope.runtime.artifact_contract import standardize_from_contract, write_artifact_contract
+from comboscope.runtime.agent_run_recorder import AgentRunRecorder
+from comboscope.runtime.llm_client import LLMClient, create_llm_client
+from comboscope.runtime.skill_runner import SkillRunner
+from comboscope.runtime.trace_writer import TraceWriter
+from comboscope.runtime.trial_archive import archive_trial_files
+
+
+AGENT2_COMMAND_PLACEHOLDERS = {
+    "{python}",
+    "{train_py}",
+    "{trial_id}",
+    "{trial_dir}",
+    "{real_output_dir}",
+    "{output_dir}",
+}
+
+
+class ComboScopeState(TypedDict, total=False):
+    experiment_dir: str
+    output_dir: str
+    ask: str
+    trial_id: str
+    repo_root: str
+    model: str
+    llm_provider: str
+    original_command: str
+    decision: str
+    errors: list[str]
+    artifact_summary_path: str
+    artifact_contract_path: str
+    scan_result_path: str
+    old_metrics_path: str
+    scene_metrics_path: str
+    badcases_path: str
+    problem_context_path: str
+    badcase_diagnosis_path: str
+    feature_hypothesis_path: str
+    experiment_plan_path: str
+    run_status_path: str
+    new_metrics_path: str
+    metric_comparison_path: str
+    review_result_path: str
+    forecast_report_path: str
+    final_report_path: str
+    backup_info: dict[str, Any]
+    real_mode: bool
+    artifact_manifest_path: str
+    column_mapping_path: str
+    standardized_prediction_path: str
+    standardized_actual_path: str
+    agent1_program_path: str
+    candidate_experiments_path: str
+    agent1_skill_route_path: str
+    agent2_execution_plan_path: str
+    output_contract_path: str
+
+
+def _paths(state: ComboScopeState) -> dict[str, Path]:
+    output = Path(state["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    return {
+        "output": output,
+        "trace": output / "trace.jsonl",
+        "scan": output / "scan_result.json",
+        "artifact": output / "artifact_summary.json",
+        "artifact_contract": output / "artifact_contract.json",
+        "manifest": output / "artifact_manifest.json",
+        "column_mapping": output / "column_mapping.json",
+        "standardized_prediction": output / "standardized_prediction.csv",
+        "standardized_actual": output / "standardized_actual.csv",
+        "code": output / "code_analysis.json",
+        "log": output / "log_summary.json",
+        "metrics_csv": output / "metrics_summary.csv",
+        "metrics_json": output / "metrics.json",
+        "scene": output / "scene_metrics.csv",
+        "badcases": output / "badcases.csv",
+        "badcase_summary": output / "badcase_summary.json",
+        "anomaly": output / "anomaly_summary.json",
+        "problem": output / "problem_context.json",
+        "badcase_diagnosis": output / "badcase_diagnosis.md",
+        "hypothesis": output / "feature_hypothesis.yaml",
+        "plan": output / "experiment_plan.yaml",
+        "analysis_report": output / "analysis_report.md",
+        "agent1_program": output / "agent1_program.md",
+        "agent1_skill_route": output / "agent1_skill_route.yaml",
+        "candidate_experiments": output / "candidate_experiments.yaml",
+        "agent2_execution_plan": output / "agent2_execution_plan.yaml",
+        "output_contract": output / "output_contract.json",
+        "run_status": output / "run_status.json",
+        "new_metrics_csv": output / "new_metrics_summary.csv",
+        "new_metrics": output / "new_metrics.json",
+        "comparison": output / "metric_comparison.json",
+        "review": output / "review_result.json",
+        "experiment_review": output / "experiment_review.md",
+        "report_context": output / "report_context.json",
+        "final_report_context": output / "final_report_context.json",
+        "forecast_report": output / "forecast_report.md",
+        "suggestions": output / "optimization_suggestions.md",
+        "final": output / "final_report.md",
+    }
+
+
+def _runner(state: ComboScopeState) -> SkillRunner:
+    repo_root = Path(state.get("repo_root") or Path.cwd())
+    return SkillRunner(repo_root / "skills")
+
+
+def _trace(state: ComboScopeState) -> TraceWriter:
+    return TraceWriter(_paths(state)["trace"])
+
+
+def _recorder(state: ComboScopeState) -> AgentRunRecorder:
+    return AgentRunRecorder(_paths(state)["output"])
+
+
+def evaluate_and_diagnose(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    with _recorder(state).step(
+        "Agent1",
+        "EvaluateAndDiagnose",
+        artifacts={
+            "scan_result": paths["scan"],
+            "artifact_summary": paths["artifact"],
+            "problem_context": paths["problem"],
+            "analysis_report": paths["analysis_report"],
+        },
+    ):
+        return _evaluate_generic_and_diagnose(state)
+
+
+def _evaluate_generic_and_diagnose(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    trace = _trace(state)
+    runner = _runner(state)
+    experiment = Path(state["experiment_dir"])
+    recorder = _recorder(state)
+    client = create_llm_client(provider=state.get("llm_provider"), model=state.get("model"))
+    scan = runner.scan_experiment(experiment)
+    code = runner.analyze_code(experiment)
+    select_call_start = len(getattr(client, "call_results", []) or [])
+    try:
+        artifact_contract = _select_artifact_contract_with_llm(
+            ask=state["ask"],
+            experiment=experiment,
+            scan=scan,
+            code=code,
+            client=client,
+        )
+    finally:
+        _record_llm_calls_since(recorder, client, select_call_start)
+    write_artifact_contract(paths["artifact_contract"], artifact_contract)
+    standardization = standardize_from_contract(
+        artifact_contract,
+        paths["standardized_prediction"],
+        paths["standardized_actual"],
+        base_dirs=[experiment],
+    )
+    artifact = {
+        "ask": state["ask"],
+        "mode_ready": True,
+        "prediction_path": paths["standardized_prediction"].as_posix(),
+        "actual_path": paths["standardized_actual"].as_posix(),
+        "raw_prediction_path": standardization["prediction_path"],
+        "raw_actual_path": standardization["actual_path"],
+        "artifact_contract_path": paths["artifact_contract"].as_posix(),
+        "standardization": standardization,
+    }
+    if artifact_contract.get("train_log_path"):
+        log_path = _resolve_contract_path(experiment, str(artifact_contract["train_log_path"]))
+        log = runner.parse_log(log_path)
+        artifact["train_log_path"] = log_path.as_posix()
+    else:
+        log = runner.parse_log(None)
+    write_json(paths["scan"], scan)
+    write_json(paths["artifact"], artifact)
+    write_json(paths["code"], code)
+    write_json(paths["log"], log)
+
+    prediction = paths["standardized_prediction"]
+    actual = paths["standardized_actual"]
+    runner.calculate_metrics(prediction, actual, paths["metrics_csv"])
+    old_metrics = metrics_csv_to_json(paths["metrics_csv"], paths["metrics_json"])
+    runner.tag_scenes(prediction, actual, paths["scene"])
+    runner.mine_badcases(prediction, actual, paths["badcases"])
+    summarize_badcases(paths["badcases"], paths["badcase_summary"])
+    runner.detect_anomalies(paths["metrics_csv"], paths["scene"], paths["log"], paths["anomaly"])
+    diagnose_call_start = len(getattr(client, "call_results", []) or [])
+    try:
+        context = _generate_problem_context_with_llm(
+            ask=state["ask"],
+            experiment=experiment,
+            artifact_contract=artifact_contract,
+            scan=scan,
+            code=code,
+            metrics=old_metrics,
+            scene_metrics=read_csv_records(paths["scene"], limit=20),
+            badcase_summary=_read_json(paths["badcase_summary"]),
+            client=client,
+            output_md=paths["badcase_diagnosis"],
+        )
+    finally:
+        _record_llm_calls_since(recorder, client, diagnose_call_start)
+    context.update(
+        {
+            "experiment_dir": experiment.as_posix(),
+            "code_files": scan.get("code_files", []),
+            "source_entrypoint": artifact_contract.get("source_entrypoint"),
+            "entrypoint_candidates": scan.get("possible_entrypoints", []),
+            "model_family": artifact_contract.get("model_family", "unknown"),
+            "objective": artifact_contract.get("objective", "unknown"),
+            "output_contract": artifact_contract.get("output_contract", "forecast_outputs_to_standard_metrics"),
+            "artifact_contract_path": paths["artifact_contract"].as_posix(),
+        }
+    )
+    write_json(paths["problem"], context)
+    trace.write("evaluate_and_diagnose", {"metrics": old_metrics, "problem": context.get("main_problem")})
+    return {
+        **state,
+        "real_mode": True,
+        "scan_result_path": paths["scan"].as_posix(),
+        "artifact_summary_path": paths["artifact"].as_posix(),
+        "artifact_contract_path": paths["artifact_contract"].as_posix(),
+        "old_metrics_path": paths["metrics_json"].as_posix(),
+        "scene_metrics_path": paths["scene"].as_posix(),
+        "badcases_path": paths["badcases"].as_posix(),
+        "problem_context_path": paths["problem"].as_posix(),
+        "badcase_diagnosis_path": paths["badcase_diagnosis"].as_posix(),
+    }
+
+
+def _select_artifact_contract_with_llm(
+    *,
+    ask: str,
+    experiment: Path,
+    scan: dict[str, Any],
+    code: dict[str, Any],
+    client: LLMClient,
+) -> dict[str, Any]:
+    data_headers = _data_headers_for_llm(experiment, scan)
+    prompt = yaml.safe_dump(
+        {
+            "task": "Select the artifacts and column contract for a generic forecasting experiment. Return only YAML.",
+            "ask": ask,
+            "experiment_dir": experiment.as_posix(),
+            "required_schema": {
+                "prediction_path": "relative or absolute CSV containing predictions",
+                "actual_path": "relative or absolute CSV containing actuals; may equal prediction_path",
+                "prediction_column": "column name to rename to prediction",
+                "actual_column": "column name to rename to actual",
+                "date_column": "optional date column",
+                "id_columns": ["optional entity key columns"],
+                "passthrough_columns": ["optional scene columns available before prediction"],
+                "split_column": "optional split column",
+                "split_value": "optional split value such as test",
+                "train_log_path": "optional train log path",
+                "source_entrypoint": "relative Python entrypoint for training",
+                "model_family": "model family if code evidence supports it, else unknown",
+                "objective": "objective if code evidence supports it, else unknown",
+                "output_contract": "short generic output contract description",
+            },
+            "scan_result": scan,
+            "code_analysis": {
+                "entrypoints": code.get("entrypoints", []),
+                "argparse_args": code.get("argparse_args", []),
+                "feature_modules": code.get("feature_modules", []),
+                "model_modules": code.get("model_modules", []),
+            },
+            "data_headers": data_headers,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    contract = _complete_llm_yaml_mapping(
+        client,
+        "You are ComboScope Agent1. Select artifacts from evidence only. Return YAML and do not invent paths.",
+        prompt,
+        agent="Agent1",
+        step="SelectArtifacts",
+    )
+    return _validate_or_repair_artifact_contract(
+        contract,
+        client=client,
+        experiment=experiment,
+        original_prompt=prompt,
+        data_headers=data_headers,
+    )
+
+
+def _validate_or_repair_artifact_contract(
+    contract: dict[str, Any],
+    *,
+    client: LLMClient,
+    experiment: Path,
+    original_prompt: str,
+    data_headers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    try:
+        return _validated_artifact_contract(contract, experiment)
+    except Exception as first_error:  # noqa: BLE001 - repair only with LLM, then validate again.
+        repair_prompt = yaml.safe_dump(
+            {
+                "task": "Repair the artifact contract. Return only YAML with the same schema.",
+                "hard_rules": [
+                    "Use only listed paths and columns.",
+                    "prediction_column must exist in prediction_path columns.",
+                    "actual_column must exist in actual_path columns.",
+                    "Do not infer business-specific file patterns.",
+                    "Do not add explanations or markdown.",
+                ],
+                "validation_error": str(first_error),
+                "invalid_contract": contract,
+                "data_headers": data_headers,
+                "original_prompt": original_prompt,
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        repaired = _complete_llm_yaml_mapping(
+            client,
+            "You are ComboScope Agent1. Repair only the artifact contract schema and columns. Return YAML.",
+            repair_prompt,
+            agent="Agent1",
+            step="SelectArtifacts",
+        )
+        return _validated_artifact_contract(repaired, experiment)
+
+
+def _validated_artifact_contract(contract: dict[str, Any], experiment: Path) -> dict[str, Any]:
+    for key in ("prediction_path", "actual_path", "prediction_column", "actual_column", "source_entrypoint"):
+        if not isinstance(contract.get(key), str) or not str(contract[key]).strip():
+            raise ValueError(f"artifact contract missing required field: {key}")
+    prediction_path = _resolve_contract_path(experiment, str(contract["prediction_path"]))
+    actual_path = _resolve_contract_path(experiment, str(contract["actual_path"]))
+    _resolve_contract_path(experiment, str(contract["source_entrypoint"]))
+    if contract.get("train_log_path"):
+        _resolve_contract_path(experiment, str(contract["train_log_path"]))
+    prediction_headers = _read_csv_headers(prediction_path)
+    actual_headers = _read_csv_headers(actual_path)
+    if str(contract["prediction_column"]) not in prediction_headers:
+        raise ValueError(
+            f"prediction_column column not found: {contract['prediction_column']}; "
+            f"path={prediction_path}; available={prediction_headers}"
+        )
+    if str(contract["actual_column"]) not in actual_headers:
+        raise ValueError(
+            f"actual_column column not found: {contract['actual_column']}; "
+            f"path={actual_path}; available={actual_headers}"
+        )
+    split_column = contract.get("split_column")
+    if split_column and (str(split_column) not in prediction_headers or str(split_column) not in actual_headers):
+        raise ValueError(f"split_column must exist in both prediction and actual files: {split_column}")
+    contract.setdefault("id_columns", [])
+    contract.setdefault("passthrough_columns", [])
+    contract.setdefault("model_family", "unknown")
+    contract.setdefault("objective", "unknown")
+    contract.setdefault("output_contract", "forecast_outputs_to_standard_metrics")
+    return contract
+
+
+def _generate_problem_context_with_llm(
+    *,
+    ask: str,
+    experiment: Path,
+    artifact_contract: dict[str, Any],
+    scan: dict[str, Any],
+    code: dict[str, Any],
+    metrics: dict[str, Any],
+    scene_metrics: list[dict[str, Any]],
+    badcase_summary: dict[str, Any],
+    client: LLMClient,
+    output_md: Path,
+) -> dict[str, Any]:
+    skill_evidence = {
+        "metrics": metrics,
+        "scene_metrics_sample": scene_metrics,
+        "badcase_summary": badcase_summary,
+        "artifact_contract": artifact_contract,
+        "entrypoints": scan.get("possible_entrypoints", []),
+        "code_functions": code.get("function_defs", []) or code.get("code_identifiers", []),
+    }
+    prompt = yaml.safe_dump(
+        {
+            "task": "Diagnose forecast badcases and produce the problem context for Agent1 planning. Skills are evidence only; do not invent facts.",
+            "ask": ask,
+            "experiment_dir": experiment.as_posix(),
+            "required_schema": {
+                "main_problem": "short generic problem id",
+                "affected_scenes": ["scene labels or segments"],
+                "error_direction": "underestimate, overestimate, mixed, or unknown",
+                "evidence": ["specific metric/scene/badcase evidence strings"],
+                "candidate_causes": ["hypotheses tied to code/log/metric evidence"],
+                "feature_opportunities": ["high-level opportunities only if supported"],
+                "available_fields": ["columns from artifact contract useful to Agent2"],
+                "available_feature_functions": ["relevant functions/modules from code evidence"],
+                "available_cli_args": ["relevant CLI args from code evidence"],
+                "available_code_locations": ["relative Python files Agent2 may inspect"],
+                "badcase_diagnosis_markdown": "free-form Markdown diagnosis written by the model",
+            },
+            "skill_evidence": skill_evidence,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    context = _complete_llm_yaml_mapping(
+        client,
+        "You are ComboScope Agent1. Produce a generic forecasting badcase diagnosis and planning context from skill evidence only.",
+        prompt,
+        agent="Agent1",
+        step="DiagnoseBadcases",
+    )
+    if not isinstance(context.get("main_problem"), str) or not context["main_problem"].strip():
+        raise ValueError("badcase diagnosis missing main_problem")
+    if not isinstance(context.get("evidence"), list) or not context["evidence"]:
+        raise ValueError("badcase diagnosis must include evidence")
+    markdown = context.pop("badcase_diagnosis_markdown", "")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise ValueError("badcase diagnosis missing badcase_diagnosis_markdown")
+    output_md.write_text(markdown.strip() + "\n", encoding="utf-8")
+    context.setdefault("available_fields", _contract_fields(artifact_contract))
+    context.setdefault("available_feature_functions", _available_feature_functions(code))
+    context.setdefault("available_cli_args", _available_cli_args(code))
+    context.setdefault("available_code_locations", _available_code_locations(code, artifact_contract.get("source_entrypoint")))
+    return context
+
+
+def _data_headers_for_llm(experiment: Path, scan: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates = []
+    for key in ("data_files", "candidate_prediction_files", "actual_files", "domain_artifact_files", "metrics_files"):
+        candidates.extend(scan.get(key, []) or [])
+    records: list[dict[str, Any]] = []
+    for rel_path in list(dict.fromkeys(str(item) for item in candidates))[:30]:
+        path = _resolve_contract_path(experiment, rel_path, must_exist=False)
+        if not path.exists() or path.suffix.lower() != ".csv":
+            continue
+        try:
+            headers = _read_csv_headers(path)
+        except (OSError, StopIteration, UnicodeDecodeError):
+            headers = []
+        records.append({"path": rel_path, "columns": [str(item).lstrip("\ufeff") for item in headers]})
+    return records
+
+
+def _read_csv_headers(path: Path) -> list[str]:
+    last_error: UnicodeDecodeError | None = None
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin1"):
+        try:
+            with path.open(newline="", encoding=encoding) as handle:
+                reader = csv.reader(handle)
+                return [str(item).lstrip("\ufeff") for item in next(reader)]
+        except UnicodeDecodeError as exc:
+            last_error = exc
+            continue
+    if last_error is not None:
+        raise last_error
+    return []
+
+
+def _contract_fields(contract: dict[str, Any]) -> list[str]:
+    fields = [
+        contract.get("date_column"),
+        contract.get("prediction_column"),
+        contract.get("actual_column"),
+        contract.get("split_column"),
+        *(contract.get("id_columns") or []),
+        *(contract.get("passthrough_columns") or []),
+    ]
+    return [str(item) for item in dict.fromkeys(fields) if item]
+
+
+def _resolve_contract_path(root: Path, value: str, *, must_exist: bool = True) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = root / path
+    path = path.resolve()
+    if must_exist and not path.exists():
+        raise FileNotFoundError(f"LLM-selected path does not exist: {path}")
+    return path
+
+
+def _complete_llm_yaml_mapping(
+    client: LLMClient,
+    system_prompt: str,
+    prompt: str,
+    *,
+    agent: str,
+    step: str,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"agent": agent, "step": step}
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    result = client.complete_with_usage(system_prompt, prompt, **kwargs)
+    if not result.success or not result.content:
+        raise RuntimeError(f"{agent} {step} LLM call failed or returned empty content")
+    try:
+        parsed = yaml.safe_load(_strip_code_fence(result.content)) or {}
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{agent} {step} did not return valid YAML") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{agent} {step} must return a YAML mapping")
+    return parsed
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if lines and lines[0].startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip().startswith("```"):
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _available_feature_functions(code_analysis: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    for key in ("feature_functions", "function_defs", "code_identifiers", "feature_modules", "model_modules", "entrypoints"):
+        raw = code_analysis.get(key) or []
+        if isinstance(raw, list):
+            values.extend(str(item) for item in raw)
+    return sorted(dict.fromkeys(values))
+
+
+def _available_cli_args(code_analysis: dict[str, Any]) -> list[str]:
+    raw = code_analysis.get("argparse_args") or code_analysis.get("cli_args") or []
+    return sorted(dict.fromkeys(str(item) for item in raw if str(item).startswith("--"))) if isinstance(raw, list) else []
+
+
+def _available_code_locations(code_analysis: dict[str, Any], source_entrypoint: str | None = None) -> list[str]:
+    values: list[str] = []
+    if source_entrypoint:
+        values.append(str(source_entrypoint))
+    for key in ("entrypoints", "feature_modules", "model_modules"):
+        raw = code_analysis.get(key) or []
+        if isinstance(raw, list):
+            values.extend(str(item) for item in raw if str(item).endswith(".py"))
+    return sorted(dict.fromkeys(values))
+
+
+def _enrich_problem_context_for_real_plan(problem_context: dict[str, Any], paths: dict[str, Path]) -> dict[str, Any]:
+    enriched = {**problem_context}
+    if paths["code"].exists():
+        code = json.loads(paths["code"].read_text(encoding="utf-8"))
+        enriched.setdefault("available_feature_functions", _available_feature_functions(code))
+        enriched.setdefault("available_cli_args", _available_cli_args(code))
+        enriched.setdefault("available_code_locations", _available_code_locations(code, enriched.get("source_entrypoint")))
+    return enriched
+
+def generate_experiment_plan_node(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    recorder = _recorder(state)
+    with recorder.step(
+        "Agent1",
+        "GenerateExperimentPlan",
+        artifacts={
+            "agent1_skill_route": paths["agent1_skill_route"],
+            "feature_hypothesis": paths["hypothesis"],
+            "experiment_plan": paths["plan"],
+            "agent1_program": paths["agent1_program"],
+            "forecast_report": paths["forecast_report"],
+        },
+    ):
+        trace = _trace(state)
+        repo_root = Path(state.get("repo_root") or Path.cwd())
+        skill_text = SkillRunner(repo_root / "skills").manager.load_skill("forecast-optimization-advisor").content
+        problem_context = json.loads(paths["problem"].read_text(encoding="utf-8"))
+        client = create_llm_client(provider=state.get("llm_provider"), model=state.get("model"))
+        llm_call_start = len(getattr(client, "call_results", []) or [])
+        _write_agent1_skill_route(paths["agent1_skill_route"], problem_context)
+        try:
+            if state.get("real_mode"):
+                problem_context = _enrich_problem_context_for_real_plan(problem_context, paths)
+                write_json(paths["problem"], problem_context)
+                hypothesis = generate_real_feature_hypothesis(problem_context, skill_text, client)
+                plan = generate_real_experiment_plan(
+                    hypothesis,
+                    state["trial_id"],
+                    (paths["output"] / "code" / "train.py").as_posix(),
+                    problem_context,
+                )
+                write_yaml(paths["candidate_experiments"], {"candidate_experiments": plan["candidate_experiments"]})
+                write_agent1_program(paths["agent1_program"], problem_context, plan)
+            else:
+                hypothesis = generate_feature_hypothesis(problem_context, skill_text, client)
+                plan = generate_experiment_plan(hypothesis, state["trial_id"])
+            write_yaml(paths["hypothesis"], hypothesis)
+            write_yaml(paths["plan"], plan)
+            write_analysis_report(paths["analysis_report"], problem_context, hypothesis)
+            _build_agent1_report_context(state, paths)
+            _write_llm_forecast_report(
+                context_path=paths["report_context"],
+                report_path=paths["forecast_report"],
+                suggestions_path=paths["suggestions"],
+                repo_root=repo_root,
+                client=client,
+            )
+        finally:
+            _record_llm_calls_since(recorder, client, llm_call_start)
+        trace.write("generate_experiment_plan", {"trial_id": state["trial_id"], "features": [c["feature_name"] for c in plan["changes"]]})
+        return {
+            **state,
+            "feature_hypothesis_path": paths["hypothesis"].as_posix(),
+            "experiment_plan_path": paths["plan"].as_posix(),
+            "agent1_program_path": paths["agent1_program"].as_posix() if state.get("real_mode") else "",
+            "candidate_experiments_path": paths["candidate_experiments"].as_posix() if state.get("real_mode") else "",
+            "agent1_skill_route_path": paths["agent1_skill_route"].as_posix(),
+            "forecast_report_path": paths["forecast_report"].as_posix(),
+        }
+
+
+def run_experiment_node(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    with _recorder(state).step(
+        "Agent2",
+        "RunExperiment",
+        artifacts={
+            "agent2_execution_plan": paths["agent2_execution_plan"],
+            "run_status": paths["run_status"],
+        },
+    ):
+        trace = _trace(state)
+        plan = yaml.safe_load(paths["plan"].read_text(encoding="utf-8"))
+        client = create_llm_client(provider=state.get("llm_provider"), model=state.get("model"))
+        llm_call_start = len(getattr(client, "call_results", []) or [])
+        try:
+            execution_plan = _build_agent2_execution_plan(plan, state, client)
+        finally:
+            _record_llm_calls_since(_recorder(state), client, llm_call_start)
+        write_yaml(paths["agent2_execution_plan"], execution_plan)
+        if state.get("real_mode"):
+            run_call_start = len(getattr(client, "call_results", []) or [])
+            try:
+                run_status = run_real_experiment(
+                    state["experiment_dir"],
+                    paths["output"],
+                    plan,
+                    llm_client=client,
+                    execution_plan=execution_plan,
+                )
+            finally:
+                _record_llm_calls_since(_recorder(state), client, run_call_start)
+            trace.write("run_real_experiment", {"run_status": run_status})
+            return {
+                **state,
+                "backup_info": {},
+                "run_status_path": paths["run_status"].as_posix(),
+                "agent2_execution_plan_path": paths["agent2_execution_plan"].as_posix(),
+                "output_contract_path": run_status.get("output_contract_path", ""),
+            }
+
+        applied = apply_experiment_plan(paths["plan"], state["experiment_dir"])
+        run_status = run_experiment(state["experiment_dir"], paths["output"])
+        trace.write("run_experiment", {"applied": applied["success"], "run_status": run_status})
+        return {
+            **state,
+            "backup_info": applied["backup_info"],
+            "run_status_path": paths["run_status"].as_posix(),
+            "agent2_execution_plan_path": paths["agent2_execution_plan"].as_posix(),
+        }
+
+
+def review_result_node(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    with _recorder(state).step(
+        "Agent2",
+        "ReviewResult",
+        artifacts={
+            "new_metrics": paths["new_metrics"],
+            "metric_comparison": paths["comparison"],
+            "review_result": paths["review"],
+            "experiment_review": paths["experiment_review"],
+        },
+    ):
+        trace = _trace(state)
+        runner = _runner(state)
+        artifact = json.loads(paths["artifact"].read_text(encoding="utf-8"))
+        run_status = json.loads(paths["run_status"].read_text(encoding="utf-8"))
+        old_metrics = json.loads(paths["metrics_json"].read_text(encoding="utf-8"))
+        if run_status.get("train_success") and run_status.get("eval_success"):
+            actual_path = run_status.get("actual_path") or artifact["actual_path"]
+            runner.calculate_metrics(run_status["prediction_path"], actual_path, paths["new_metrics_csv"])
+            new_metrics = metrics_csv_to_json(paths["new_metrics_csv"], paths["new_metrics"])
+        else:
+            new_metrics = write_json(paths["new_metrics"], old_metrics)
+        comparison = compare_metrics(old_metrics, new_metrics, run_status)
+        write_json(paths["comparison"], comparison)
+        review = {
+            "decision": comparison["decision"],
+            "reason": comparison["reason"],
+            "wape_delta": comparison["wape_delta"],
+            "bias_delta": comparison["bias_delta"],
+        }
+        write_review(paths["review"], review)
+        if comparison["decision"] == "rollback" and not state.get("real_mode"):
+            rollback_change(state.get("backup_info", {}))
+        write_experiment_review(paths["experiment_review"], comparison, run_status)
+        trace.write("review_result", review)
+        return {
+            **state,
+            "decision": comparison["decision"],
+            "new_metrics_path": paths["new_metrics"].as_posix(),
+            "metric_comparison_path": paths["comparison"].as_posix(),
+            "review_result_path": paths["review"].as_posix(),
+        }
+
+
+def write_final_report_node(state: ComboScopeState) -> ComboScopeState:
+    paths = _paths(state)
+    with _recorder(state).step(
+        "Agent1",
+        "WriteFinalReport",
+        artifacts={
+            "forecast_report": paths["forecast_report"],
+            "final_report": paths["final"],
+            "artifact_index": paths["output"] / "artifact_index.md",
+        },
+    ):
+        trace = _trace(state)
+        if not paths["forecast_report"].exists():
+            raise FileNotFoundError(
+                f"Agent1 forecast_report.md is required before final report: {paths['forecast_report'].as_posix()}"
+            )
+        _enrich_report_context(paths)
+        report_client = create_llm_client(provider=state.get("llm_provider"), model=state.get("model"))
+        final_context = _build_final_report_context_from_paths(paths)
+        write_final_report_context(final_context, paths["final_report_context"])
+        try:
+            _write_llm_final_report(
+                final_context_path=paths["final_report_context"],
+                final_report_path=paths["final"],
+                forecast_report_path=paths["forecast_report"],
+                client=report_client,
+            )
+        finally:
+            _recorder(state).record_llm_call(report_client.last_call)
+        archive_trial_files(paths["output"])
+        _recorder(state).write_artifact_index()
+        trace.write("write_final_report", {"final_report": paths["final"].as_posix()})
+        return {**state, "final_report_path": paths["final"].as_posix()}
+
+
+def _build_agent1_report_context(state: ComboScopeState, paths: dict[str, Path]) -> None:
+    runner = _runner(state)
+    runner.build_report_context(
+        ask=state["ask"],
+        mode="full",
+        scan_result=paths["scan"],
+        artifact_summary=paths["artifact"],
+        code_analysis=paths["code"],
+        log_summary=paths["log"],
+        metrics=paths["metrics_csv"],
+        scene_metrics=paths["scene"],
+        badcases=paths["badcases"],
+        anomaly_summary=paths["anomaly"],
+        output=paths["report_context"],
+    )
+    _enrich_report_context(paths)
+
+
+def _enrich_report_context(paths: dict[str, Path]) -> None:
+    context = json.loads(paths["report_context"].read_text(encoding="utf-8"))
+    optional_json = {
+        "experiment_plan": paths["plan"],
+        "feature_hypothesis": paths["hypothesis"],
+        "run_status": paths["run_status"],
+        "metric_comparison": paths["comparison"],
+        "new_metrics": paths["new_metrics"],
+        "review_result": paths["review"],
+    }
+    for key, path in optional_json.items():
+        if path.exists():
+            if path.suffix in {".yaml", ".yml"}:
+                context[key] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            else:
+                context[key] = json.loads(path.read_text(encoding="utf-8"))
+    feature_audit = paths["output"] / "code" / "agent2_feature_application_audit.yaml"
+    if feature_audit.exists():
+        context["feature_application_audit"] = yaml.safe_load(feature_audit.read_text(encoding="utf-8")) or {}
+    if paths["badcase_diagnosis"].exists():
+        context["badcase_diagnosis_md"] = paths["badcase_diagnosis"].read_text(encoding="utf-8", errors="ignore")
+    write_json(paths["report_context"], context)
+
+
+def _write_llm_forecast_report(
+    *,
+    context_path: Path,
+    report_path: Path,
+    suggestions_path: Path,
+    repo_root: Path,
+    client: LLMClient,
+) -> None:
+    context = json.loads(context_path.read_text(encoding="utf-8"))
+    skill_path = repo_root / "skills" / "forecast-report-writer" / "SKILL.md"
+    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.exists() else ""
+    prompt = yaml.safe_dump(
+        {
+            "task": "Write forecast_report.md freely in Chinese from report_context evidence, following the skill rules. Return Markdown only.",
+            "skill_rules": skill_text,
+            "report_context": context,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    result = client.complete_with_usage(
+        "You are ComboScope Agent1 report writer. Use only provided evidence. Return Markdown, no code fence.",
+        prompt,
+        agent="Agent1",
+        step="WriteForecastReport",
+    )
+    if not result.success or not result.content:
+        raise RuntimeError("Agent1 WriteForecastReport LLM call failed or returned empty content")
+    report = _strip_code_fence(result.content).strip()
+    if not report:
+        raise ValueError("Agent1 WriteForecastReport returned blank Markdown")
+    report_path.write_text(report + "\n", encoding="utf-8")
+    suggestions_path.write_text(report + "\n", encoding="utf-8")
+
+
+def _write_llm_final_report(
+    *,
+    final_context_path: Path,
+    final_report_path: Path,
+    forecast_report_path: Path,
+    client: LLMClient,
+) -> None:
+    final_context = json.loads(final_context_path.read_text(encoding="utf-8"))
+    forecast_excerpt = _read_text_excerpt(forecast_report_path, limit=6000)
+    prompt = yaml.safe_dump(
+        {
+            "task": "Write final_report.md in Chinese as the final experiment verification report. Return Markdown only.",
+            "hard_rules": [
+                "Use final_report_context as the source of truth for decision, metrics, run status, and artifact paths.",
+                "Do not change the deterministic keep/rollback decision.",
+                "Do not paste the full forecast_report; reference it as Agent1 evidence.",
+                "Focus on whether Agent2's modified experiment was valid, what changed, metrics comparison, failure/success reason, and next action.",
+                "Return Markdown only, no code fence.",
+            ],
+            "required_sections": [
+                "1. 结论",
+                "2. Agent1 诊断与建议来源",
+                "3. Agent2 执行与代码修改",
+                "4. 指标对比与决策",
+                "5. 失败或提升原因",
+                "6. 下一步动作",
+                "附录产物",
+            ],
+            "final_report_context": final_context,
+            "agent1_forecast_report_excerpt": forecast_excerpt,
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    result = client.complete_with_usage(
+        "You are ComboScope final report writer. Use only provided evidence and preserve deterministic decisions.",
+        prompt,
+        agent="Agent1",
+        step="WriteFinalReport",
+    )
+    if not result.success or not result.content:
+        raise RuntimeError("Agent1 WriteFinalReport LLM call failed or returned empty content")
+    report = _strip_code_fence(result.content).strip()
+    if not report:
+        raise ValueError("Agent1 WriteFinalReport returned blank Markdown")
+    final_report_path.write_text(report + "\n", encoding="utf-8")
+
+
+def _build_final_report_context_from_paths(paths: dict[str, Path]) -> dict[str, Any]:
+    return build_final_report_context(
+        review_result=_read_json(paths["review"]),
+        metric_comparison=_read_json(paths["comparison"]),
+        old_metrics=_read_json(paths["metrics_json"]),
+        new_metrics=_read_json(paths["new_metrics"]),
+        problem_context=_read_json(paths["problem"]),
+        experiment_plan=_read_yaml(paths["plan"]),
+        run_status=_read_json(paths["run_status"]),
+        artifacts={
+            "完整评测报告": paths["forecast_report"].as_posix(),
+            "badcase 明细": paths["badcases"].as_posix(),
+            "细粒度指标": paths["scene"].as_posix(),
+            "训练日志": (paths["output"] / "logs" / "train.log").as_posix()
+            if (paths["output"] / "logs" / "train.log").exists()
+            else (paths["output"] / "train.log").as_posix(),
+            "特征应用审计": (paths["output"] / "code" / "agent2_feature_application_audit.yaml").as_posix(),
+            "执行 trace": paths["trace"].as_posix(),
+            "产物索引": (paths["output"] / "artifact_index.md").as_posix(),
+        },
+    )
+
+
+def _read_text_excerpt(path: Path, *, limit: int) -> str:
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    return text[:limit]
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text(encoding="utf-8"))
+    return value if isinstance(value, dict) else {}
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    value = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_agent1_skill_route(path: Path, problem_context: dict[str, Any]) -> None:
+    route = {
+        "agent": "Agent1",
+        "mode": "llm_led_with_skill_evidence",
+        "selected_skills": [
+            "forecast-experiment-scanner",
+            "forecast-code-log-analyzer",
+            "forecast-evaluation-analyzer",
+            "forecast-badcase-locator",
+            "forecast-optimization-advisor",
+            "forecast-report-writer",
+        ],
+        "main_problem": problem_context.get("main_problem"),
+        "notes": [
+            "LLM selects artifacts, diagnoses badcases, drafts hypotheses, and writes reports from skill evidence.",
+            "Python validates schemas and computes metrics, but does not choose business-specific experiment ideas.",
+            "Skill outputs are passed as artifact paths, not large DataFrames in state.",
+        ],
+    }
+    write_yaml(path, route)
+
+
+def _record_llm_calls_since(recorder: AgentRunRecorder, client: LLMClient, start_index: int) -> None:
+    results = getattr(client, "call_results", None)
+    if isinstance(results, list):
+        for result in results[start_index:]:
+            recorder.record_llm_call(result)
+        return
+    recorder.record_llm_call(client.last_call)
+
+
+def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, client: LLMClient) -> dict[str, Any]:
+    experiment = Path(state["experiment_dir"])
+    paths = _paths(state)
+    evidence = _agent2_execution_evidence(state, experiment)
+    prompt = yaml.safe_dump(
+        {
+            "task": "Build the concrete execution plan for this generic forecasting trial. Return only YAML.",
+            "ask": state.get("ask", ""),
+            "experiment_dir": experiment.as_posix(),
+            "original_command": state.get("original_command", ""),
+            "required_schema": {
+                "agent": "Agent2",
+                "trial_id": plan.get("trial_id", state.get("trial_id")),
+                "source_entrypoint": "relative Python source entrypoint to copy into trial code/train.py",
+                "python_dependencies": ["relative Python dependency files to copy into trial code/"],
+                "required_data_files": [
+                    {
+                        "path": "relative or absolute input data file",
+                        "cli_arg": "optional CLI flag that should receive the trial copy path",
+                    }
+                ],
+                "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
+                "output_contract": {
+                    "prediction_path": "relative to trial dir or real_output_dir after training",
+                    "actual_path": "relative to trial dir or real_output_dir after training",
+                    "prediction_column": "column name",
+                    "actual_column": "column name",
+                    "date_column": "optional date column",
+                    "id_columns": ["optional key columns"],
+                    "passthrough_columns": ["optional scene columns"],
+                    "split_column": "optional split column",
+                    "split_value": "optional split value",
+                },
+                "guardrails": [
+                    "copy files only into runs/<trial>/code or runs/<trial>/data",
+                    "do not modify original experiment source files",
+                    "do not change metric definitions, labels, or data split",
+                ],
+            },
+            "hard_rules": [
+                "Use source_entrypoint and python_dependencies only from existing Python files.",
+                "Use required_data_files only from existing data/config files listed in evidence, or [] if none are needed.",
+                "train_command may use only these placeholders: "
+                + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
+                "Do not invent placeholders such as {data_path}; use copied data paths through code edits or concrete trial-relative paths.",
+                "If the source already exposes an output CLI flag in argparse_args, prefer that exact flag.",
+                "output_contract paths must be relative to real_output_dir or trial dir and must not contain placeholders.",
+                "Return YAML only, without markdown.",
+            ],
+            "experiment_plan": plan,
+            "evidence": evidence,
+            "agent1_forecast_report_path": paths["forecast_report"].as_posix(),
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    parsed = _complete_llm_yaml_mapping(
+        client,
+        "You are ComboScope Agent2. Return a complete YAML execution plan from evidence only.",
+        prompt,
+        agent="Agent2",
+        step="BuildExecutionPlan",
+    )
+    return _validate_or_repair_agent2_execution_plan(
+        parsed,
+        client=client,
+        experiment=experiment,
+        plan=plan,
+        state=state,
+        original_prompt=prompt,
+        evidence=evidence,
+    )
+
+
+def _agent2_execution_evidence(state: ComboScopeState, experiment: Path) -> dict[str, Any]:
+    paths = _paths(state)
+    scan = _read_json(paths["scan"])
+    code = _read_json(paths["code"])
+    artifact_contract = _read_json(paths["artifact_contract"])
+    data_headers = _data_headers_for_llm(experiment, scan)
+    existing_python_files = sorted(
+        dict.fromkeys(
+            str(item)
+            for item in [
+                *(scan.get("code_files", []) or []),
+                *(scan.get("possible_entrypoints", []) or []),
+                *(code.get("entrypoints", []) or []),
+                *(code.get("evaluation_entrypoints", []) or []),
+            ]
+            if str(item).endswith(".py")
+        )
+    )
+    existing_data_files = sorted(
+        dict.fromkeys(
+            str(item)
+            for key in ("data_files", "config_files", "candidate_prediction_files", "actual_files", "domain_artifact_files")
+            for item in (scan.get(key, []) or [])
+        )
+    )
+    return {
+        "existing_python_files": existing_python_files,
+        "entrypoints": code.get("entrypoints", []) or scan.get("possible_entrypoints", []),
+        "argparse_args": code.get("argparse_args", []),
+        "existing_data_files": existing_data_files,
+        "data_headers": data_headers,
+        "artifact_contract": artifact_contract,
+        "code_functions": code.get("function_defs", []),
+        "original_command": state.get("original_command", ""),
+        "agent1_forecast_report_path": paths["forecast_report"].as_posix() if paths["forecast_report"].exists() else "",
+        "agent1_forecast_report_excerpt": _read_text_excerpt(paths["forecast_report"], limit=6000),
+    }
+
+
+def _validate_or_repair_agent2_execution_plan(
+    execution_plan: dict[str, Any],
+    *,
+    client: LLMClient,
+    experiment: Path,
+    plan: dict[str, Any],
+    state: ComboScopeState,
+    original_prompt: str,
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        return _validated_agent2_execution_plan(execution_plan, experiment, plan, state)
+    except Exception as first_error:  # noqa: BLE001 - repair only with LLM, then validate again.
+        repair_prompt = yaml.safe_dump(
+            {
+                "task": "Repair the Agent2 execution plan so it validates. Return only YAML with the same schema.",
+                "validation_error": str(first_error),
+                "hard_rules": [
+                    "Do not invent paths. source_entrypoint, python_dependencies, and required_data_files must exist.",
+                    "Use only these train_command placeholders: " + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
+                    "Remove unsupported placeholders such as {data_path}.",
+                    "Do not add a data CLI argument unless the entrypoint supports it or your code edits will explicitly add it.",
+                    "If copied actual data is needed in output_contract, use data/<copied filename>.",
+                    "output_contract paths must not contain placeholders.",
+                    "Return YAML only, without markdown.",
+                ],
+                "invalid_execution_plan": execution_plan,
+                "experiment_plan": plan,
+                "evidence": evidence,
+                "original_prompt": original_prompt,
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        repaired = _complete_llm_yaml_mapping(
+            client,
+            "You are ComboScope Agent2. Repair only invalid paths, placeholders, and schema fields. Return YAML.",
+            repair_prompt,
+            agent="Agent2",
+            step="BuildExecutionPlan",
+        )
+        return _validated_agent2_execution_plan(repaired, experiment, plan, state)
+
+
+def _validated_agent2_execution_plan(
+    execution_plan: dict[str, Any],
+    experiment: Path,
+    plan: dict[str, Any],
+    state: ComboScopeState,
+) -> dict[str, Any]:
+    for key in ("source_entrypoint", "train_command", "output_contract"):
+        if key not in execution_plan:
+            raise ValueError(f"Agent2 execution plan missing required field: {key}")
+    source_entrypoint = str(execution_plan.get("source_entrypoint") or "").strip()
+    if not source_entrypoint:
+        raise ValueError("Agent2 execution plan source_entrypoint must be non-empty")
+    source_path = _resolve_contract_path(experiment, source_entrypoint)
+    if source_path.suffix != ".py" or not source_path.is_file():
+        raise ValueError(f"source_entrypoint must be an existing Python file: {source_entrypoint}")
+    dependencies = execution_plan.get("python_dependencies") or execution_plan.get("dependency_files") or []
+    if not isinstance(dependencies, list):
+        raise ValueError("Agent2 execution plan python_dependencies must be a list")
+    for raw_dependency in dependencies:
+        dependency = str(raw_dependency)
+        dependency_path = _resolve_contract_path(experiment, dependency)
+        if dependency_path.suffix != ".py" or not dependency_path.is_file():
+            raise ValueError(f"python dependency must be an existing Python file: {dependency}")
+    required_data_files = execution_plan.get("required_data_files") or []
+    if not isinstance(required_data_files, list):
+        raise ValueError("Agent2 execution plan required_data_files must be a list")
+    for item in required_data_files:
+        if isinstance(item, str):
+            data_path = item
+        elif isinstance(item, dict):
+            data_path = str(item.get("path") or "")
+            cli_arg = item.get("cli_arg")
+            if cli_arg is not None and (not isinstance(cli_arg, str) or not cli_arg.startswith("--")):
+                raise ValueError(f"required_data_files cli_arg must be a CLI flag: {cli_arg}")
+        else:
+            raise ValueError("required_data_files entries must be strings or mappings")
+        if not data_path:
+            raise ValueError("required_data_files entries must include a non-empty path")
+        resolved_data = _resolve_contract_path(experiment, data_path)
+        if not resolved_data.is_file():
+            raise ValueError(f"required data file must be an existing file: {data_path}")
+    train_command = execution_plan.get("train_command")
+    if not isinstance(train_command, list) or not train_command:
+        raise ValueError("Agent2 execution plan train_command must be a non-empty list")
+    _validate_agent2_train_command(train_command)
+    output_contract = execution_plan.get("output_contract")
+    if not isinstance(output_contract, dict):
+        raise ValueError("Agent2 execution plan output_contract must be a mapping")
+    for key in ("prediction_path", "actual_path", "prediction_column", "actual_column"):
+        if not isinstance(output_contract.get(key), str) or not str(output_contract[key]).strip():
+            raise ValueError(f"Agent2 output_contract missing required field: {key}")
+    for key in ("prediction_path", "actual_path"):
+        value = str(output_contract.get(key) or "")
+        unknown = _unsupported_agent2_placeholders(value)
+        if unknown:
+            raise ValueError(f"output_contract {key} contains unsupported placeholders: {sorted(unknown)}")
+    execution_plan.setdefault("agent", "Agent2")
+    execution_plan.setdefault("trial_id", plan.get("trial_id", state.get("trial_id")))
+    execution_plan.setdefault("python_dependencies", dependencies)
+    execution_plan.setdefault("required_data_files", required_data_files)
+    execution_plan.setdefault("feature_changes", plan.get("changes", []))
+    execution_plan.setdefault("agent1_forecast_report_path", _paths(state)["forecast_report"].as_posix())
+    return execution_plan
+
+
+def _validate_agent2_train_command(train_command: list[Any]) -> None:
+    unsupported: set[str] = set()
+    for item in train_command:
+        unsupported.update(_unsupported_agent2_placeholders(str(item)))
+    if unsupported:
+        raise ValueError(f"train_command contains unsupported placeholders: {sorted(unsupported)}")
+    command_text = " ".join(str(item) for item in train_command)
+    if not any(token in command_text.split() for token in ("{train_py}", "train.py", "./train.py")):
+        raise ValueError("train_command must execute the trial train.py via {train_py}")
+
+
+def _unsupported_agent2_placeholders(value: str) -> set[str]:
+    tokens = set(re.findall(r"\{[A-Za-z_][A-Za-z0-9_]*\}", value))
+    return tokens - AGENT2_COMMAND_PLACEHOLDERS
+
+
+def build_forecast_evaluation_graph():
+    graph = StateGraph(ComboScopeState)
+    graph.add_node("EvaluateAndDiagnose", evaluate_and_diagnose)
+    graph.add_edge(START, "EvaluateAndDiagnose")
+    graph.add_edge("EvaluateAndDiagnose", END)
+    return graph.compile()
+
+
+def run_forecast_evaluation(state: ComboScopeState) -> ComboScopeState:
+    return build_forecast_evaluation_graph().invoke(state)
+
+
+def build_graph():
+    graph = StateGraph(ComboScopeState)
+    graph.add_node("ForecastEvaluationSubgraph", build_forecast_evaluation_graph())
+    graph.add_node("GenerateExperimentPlan", generate_experiment_plan_node)
+    graph.add_node("RunExperiment", run_experiment_node)
+    graph.add_node("ReviewResult", review_result_node)
+    graph.add_node("WriteFinalReport", write_final_report_node)
+    graph.add_edge(START, "ForecastEvaluationSubgraph")
+    graph.add_edge("ForecastEvaluationSubgraph", "GenerateExperimentPlan")
+    graph.add_edge("GenerateExperimentPlan", "RunExperiment")
+    graph.add_edge("RunExperiment", "ReviewResult")
+    graph.add_edge("ReviewResult", "WriteFinalReport")
+    graph.add_edge("WriteFinalReport", END)
+    return graph.compile()
+
+
+def run_once(request: dict[str, Any]) -> dict[str, Any]:
+    output_dir = Path(request["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    initial: ComboScopeState = {
+        "experiment_dir": Path(request["experiment_dir"]).resolve().as_posix(),
+        "output_dir": output_dir.resolve().as_posix(),
+        "ask": request["ask"],
+        "trial_id": request.get("trial_id", output_dir.name),
+        "repo_root": Path(request.get("repo_root") or Path.cwd()).resolve().as_posix(),
+        "model": request.get("model", "doubao"),
+        "llm_provider": request.get("llm_provider"),
+        "original_command": request.get("original_command", ""),
+        "errors": [],
+    }
+    result = build_graph().invoke(initial)
+    _refresh_completed_final_report(result)
+    return result
+
+
+def _refresh_completed_final_report(state: ComboScopeState) -> None:
+    paths = _paths(state)
+    if not paths["final"].exists() or not paths["experiment_review"].exists() or not paths["review"].exists():
+        return
+    AgentRunRecorder(paths["output"]).write_artifact_index()
+    final_context = _build_final_report_context_from_paths(paths)
+    write_final_report_context(final_context, paths["final_report_context"])
+    write_final_report(final_context, paths["final"])
+    archive_trial_files(paths["output"])

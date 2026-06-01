@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import importlib
+
+from comboscope.runtime.llm_client import LLMClient, create_llm_client
+
+
+class FakeResponse:
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        }
+
+
+class FakeStreamResponse:
+    def raise_for_status(self) -> None:
+        return None
+
+    def iter_lines(self, decode_unicode: bool = False):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"hel"}}]}',
+            'data: {"choices":[{"delta":{"content":"lo"}}]}',
+            "data: [DONE]",
+        ]
+        yield from lines
+
+
+def test_create_llm_client_uses_deepseek_provider_env(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    client = create_llm_client(provider="deepseek")
+    result = client.complete_with_usage("system", "hello", agent="Agent1", step="Plan")
+
+    assert isinstance(client, LLMClient)
+    assert client.provider == "deepseek"
+    assert client.available() is True
+    assert result.content == "ok"
+    assert result.model == "deepseek-chat"
+    assert calls[0]["url"] == "https://api.deepseek.com/chat/completions"
+    assert calls[0]["headers"]["Authorization"] == "Bearer deepseek-key"
+    assert calls[0]["json"]["model"] == "deepseek-chat"
+
+
+def test_create_llm_client_infers_deepseek_provider_from_model(monkeypatch) -> None:
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+
+    client = create_llm_client(model="deepseek-reasoner")
+
+    assert client.provider == "deepseek"
+    assert client.base_url == "https://api.deepseek.com"
+    assert client.model == "deepseek-reasoner"
+    assert client.available() is True
+
+
+def test_deepseek_v4_pro_enables_thinking_payload(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("DEEPSEEK_REASONING_EFFORT", "high")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    client = create_llm_client(provider="deepseek")
+    result = client.complete_with_usage("", "hello")
+
+    assert result.content == "ok"
+    payload = calls[0]["json"]
+    assert payload["model"] == "deepseek-v4-pro"
+    assert payload["thinking"] == {"type": "enabled"}
+    assert payload["reasoning_effort"] == "high"
+    assert "temperature" not in payload
+
+
+def test_llm_client_streams_openai_compatible_chunks(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout, stream=False):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout, "stream": stream})
+        return FakeStreamResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4-pro")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    client = create_llm_client(provider="deepseek")
+    result = client.complete_with_usage("system", "hello", agent="Agent2", step="GenerateCodeEdits", timeout=(30, 900), stream=True)
+
+    assert result.content == "hello"
+    assert result.streaming_used is True
+    assert result.timeout_seconds == (30, 900)
+    assert calls[0]["stream"] is True
+    assert calls[0]["json"]["stream"] is True
+
+
+def test_create_llm_client_can_switch_to_custom_openai_compatible_provider(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setenv("LLM_API_KEY", "generic-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "vendor-model")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    client = create_llm_client(provider="openai-compatible")
+    result = client.complete_with_usage("", "hello")
+
+    assert client.provider == "openai-compatible"
+    assert result.content == "ok"
+    assert calls[0]["url"] == "https://llm.example.com/v1/chat/completions"
+    assert calls[0]["json"]["model"] == "vendor-model"
+
+
+def test_create_llm_client_keeps_doubao_backward_compatibility(monkeypatch) -> None:
+    monkeypatch.setenv("DOUBAO_API_KEY", "doubao-key")
+    monkeypatch.setenv("DOUBAO_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+    monkeypatch.setenv("DOUBAO_MODEL", "ark-endpoint")
+
+    client = create_llm_client(model="doubao")
+
+    assert client.provider == "doubao"
+    assert client.model == "ark-endpoint"
+    assert client.available() is True
+
+
+def test_llm_client_loads_dotenv_without_overriding_existing_env(monkeypatch, tmp_path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                "DEEPSEEK_API_KEY=from-dotenv",
+                "DEEPSEEK_MODEL=deepseek-v4-pro",
+                "DEEPSEEK_REASONING_EFFORT=max",
+                "DOUBAO_MODEL=from-dotenv-doubao",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
+    monkeypatch.delenv("DEEPSEEK_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("DOUBAO_MODEL", "from-shell")
+
+    import comboscope.runtime.llm_client as llm_client
+
+    importlib.reload(llm_client)
+
+    client = llm_client.create_llm_client(provider="deepseek")
+    assert client.available() is True
+    assert client.model == "deepseek-v4-pro"
+    assert llm_client._env_value("deepseek", "REASONING_EFFORT") == "max"
+    assert llm_client._env_value("doubao", "MODEL") == "from-shell"

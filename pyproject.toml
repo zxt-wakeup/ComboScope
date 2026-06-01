@@ -1,0 +1,25 @@
+[project]
+name = "comboscope"
+version = "0.2.0"
+description = "Combo sales forecast diagnosis and experiment validation agents."
+requires-python = ">=3.11"
+dependencies = [
+  "langgraph",
+  "numpy",
+  "pandas",
+  "pydantic",
+  "pyyaml",
+  "requests",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["comboscope*"]
