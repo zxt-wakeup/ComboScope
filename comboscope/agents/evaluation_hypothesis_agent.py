@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,7 @@ def generate_real_experiment_plan(
 ) -> dict[str, Any]:
     problem_context = problem_context or {}
     candidates = _candidate_experiments(feature_hypothesis)
+    candidates = _normalize_candidate_experiments_for_existing_capabilities(candidates, problem_context)
     selected = candidates[_trial_index(trial_id) % len(candidates)]
     plan = {
         "trial_id": trial_id,
@@ -383,6 +385,67 @@ def _candidate_experiments(feature_hypothesis: dict[str, Any]) -> list[dict[str,
             }
         )
     return candidates[:3]
+
+
+def _normalize_candidate_experiments_for_existing_capabilities(
+    candidates: list[dict[str, Any]],
+    problem_context: dict[str, Any],
+) -> list[dict[str, Any]]:
+    default_windows = _rolling_windows_default_from_context(problem_context)
+    if not default_windows:
+        return candidates
+    normalized: list[dict[str, Any]] = []
+    for candidate in candidates:
+        actions = []
+        changed = False
+        for action in candidate.get("feature_actions", []) or []:
+            normalized_action = dict(action)
+            windows = _rolling_windows_from_feature_name(str(normalized_action.get("feature_name") or ""))
+            if windows and not (set(windows) - set(default_windows)):
+                replacement = _expanded_rolling_windows(default_windows)
+                normalized_action["feature_name"] = f"extend_rolling_windows_{'_'.join(str(item) for item in replacement)}"
+                normalized_action["cli_args"] = ["--rolling_windows", *[str(item) for item in replacement]]
+                normalized_action["construction"] = (
+                    f"Source already enables rolling windows {default_windows}; vary existing CLI value to {replacement}."
+                )
+                changed = True
+            actions.append(normalized_action)
+        if changed:
+            feature_name = str(actions[0].get("feature_name"))
+            candidate = {
+                **candidate,
+                "experiment_id": f"exp_{feature_name}",
+                "title": f"Enable {feature_name}",
+                "feature_actions": actions,
+                "expected_effect": f"validate whether {feature_name} improves the observed forecast error pattern",
+            }
+        normalized.append(candidate)
+    return normalized
+
+
+def _rolling_windows_default_from_context(problem_context: dict[str, Any]) -> list[int]:
+    defaults = problem_context.get("argparse_defaults") or problem_context.get("cli_defaults") or {}
+    if not isinstance(defaults, dict):
+        return []
+    for key in ("--rolling_windows", "--rolling-windows", "rolling_windows"):
+        value = defaults.get(key)
+        if isinstance(value, list) and all(isinstance(item, int) for item in value):
+            return list(value)
+    return []
+
+
+def _rolling_windows_from_feature_name(feature_name: str) -> list[int]:
+    lowered = feature_name.lower()
+    if "rolling" not in lowered:
+        return []
+    return [int(item) for item in re.findall(r"(\d+)\s*d", lowered)]
+
+
+def _expanded_rolling_windows(default_windows: list[int]) -> list[int]:
+    for candidate in [1, 14, 30]:
+        if candidate not in default_windows:
+            return sorted(set(default_windows + [candidate]))
+    return sorted(set(default_windows + [max(default_windows) * 2]))
 
 
 def _source_entrypoint(problem_context: dict[str, Any]) -> str:

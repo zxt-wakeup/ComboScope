@@ -51,3 +51,15 @@ def test_compare_metrics_rolls_back_when_agent2_codegen_failed() -> None:
 
     assert result["decision"] == "rollback"
     assert result["reason"] == "agent2 code generation failed"
+
+
+def test_compare_metrics_rolls_back_when_sample_counts_differ() -> None:
+    result = compare_metrics(
+        {"wape": 0.12, "bias": -0.03, "sample_count": 56074},
+        {"wape": 0.10, "bias": -0.031, "sample_count": 57406},
+        {"train_success": True, "eval_success": True},
+    )
+
+    assert result["decision"] == "rollback"
+    assert result["reason"] == "evaluation sample mismatch"
+    assert result["sample_count_consistent"] is False

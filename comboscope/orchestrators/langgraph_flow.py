@@ -21,7 +21,7 @@ from comboscope.agents.evaluation_hypothesis_agent import (
 from comboscope.agents.report_agent import write_experiment_review
 from comboscope.core.compare import compare_metrics
 from comboscope.core.experiment_plan import apply_experiment_plan, write_review
-from comboscope.core.real_experiment_runner import run_real_experiment
+from comboscope.core.real_experiment_runner import run_real_experiment, validate_train_command_argparse_choices
 from comboscope.core.experiment_runner import run_experiment
 from comboscope.core.reports import build_final_report_context, write_final_report_context
 from comboscope.core.rollback import rollback_change
@@ -763,10 +763,11 @@ def write_final_report_node(state: ComboScopeState) -> ComboScopeState:
             )
         finally:
             _recorder(state).record_llm_call(report_client.last_call)
-        archive_trial_files(paths["output"])
-        _recorder(state).write_artifact_index()
         trace.write("write_final_report", {"final_report": paths["final"].as_posix()})
-        return {**state, "final_report_path": paths["final"].as_posix()}
+        result = {**state, "final_report_path": paths["final"].as_posix()}
+    _recorder(state).write_artifact_index()
+    archive_trial_files(paths["output"])
+    return result
 
 
 def _build_agent1_report_context(state: ComboScopeState, paths: dict[str, Path]) -> None:
@@ -1011,10 +1012,15 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
             "hard_rules": [
                 "Use source_entrypoint and python_dependencies only from existing Python files.",
                 "Use required_data_files only from existing data/config files listed in evidence, or [] if none are needed.",
+                "train_command is only the process entrypoint for copied train.py; dependencies such as util.py must be imported/called by train.py, not executed separately.",
                 "train_command may use only these placeholders: "
                 + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
                 "Do not invent placeholders such as {data_path}; use copied data paths through code edits or concrete trial-relative paths.",
+                "Do not pass {trial_id} to argparse choice flags such as --experiment; choice values must be one of the source code choices.",
+                "Prefer making the copied train.py self-contained with trial defaults instead of piling on CLI arguments.",
                 "If the source already exposes an output CLI flag in argparse_args, prefer that exact flag.",
+                "For every required_data_files item with cli_arg, the runner will copy it to trial/data and pass that copied path to the CLI flag.",
+                "Do not use cwd-sensitive paths like data/<file> in train_command; use {trial_dir}/data/<file> or rely on the runner's declared resource override.",
                 "output_contract paths must be relative to real_output_dir or trial dir and must not contain placeholders.",
                 "Return YAML only, without markdown.",
             ],
@@ -1103,6 +1109,7 @@ def _validate_or_repair_agent2_execution_plan(
                     "Do not invent paths. source_entrypoint, python_dependencies, and required_data_files must exist.",
                     "Use only these train_command placeholders: " + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
                     "Remove unsupported placeholders such as {data_path}.",
+                    "Do not pass {trial_id} to argparse choice flags such as --experiment; use an allowed source choice or make train.py defaults self-contained.",
                     "Do not add a data CLI argument unless the entrypoint supports it or your code edits will explicitly add it.",
                     "If copied actual data is needed in output_contract, use data/<copied filename>.",
                     "output_contract paths must not contain placeholders.",
@@ -1171,6 +1178,7 @@ def _validated_agent2_execution_plan(
     if not isinstance(train_command, list) or not train_command:
         raise ValueError("Agent2 execution plan train_command must be a non-empty list")
     _validate_agent2_train_command(train_command)
+    validate_train_command_argparse_choices(train_command, source_path.read_text(encoding="utf-8", errors="ignore"))
     output_contract = execution_plan.get("output_contract")
     if not isinstance(output_contract, dict):
         raise ValueError("Agent2 execution plan output_contract must be a mapping")
@@ -1200,6 +1208,9 @@ def _validate_agent2_train_command(train_command: list[Any]) -> None:
     command_text = " ".join(str(item) for item in train_command)
     if not any(token in command_text.split() for token in ("{train_py}", "train.py", "./train.py")):
         raise ValueError("train_command must execute the trial train.py via {train_py}")
+    for item in train_command[2:]:
+        if str(item).endswith(".py"):
+            raise ValueError("train_command must not pass dependency Python files as extra positional scripts")
 
 
 def _unsupported_agent2_placeholders(value: str) -> set[str]:
@@ -1258,7 +1269,6 @@ def _refresh_completed_final_report(state: ComboScopeState) -> None:
     paths = _paths(state)
     if not paths["final"].exists() or not paths["experiment_review"].exists() or not paths["review"].exists():
         return
-    AgentRunRecorder(paths["output"]).write_artifact_index()
     final_context = _build_final_report_context_from_paths(paths)
     write_final_report_context(final_context, paths["final_report_context"])
     write_final_report(final_context, paths["final"])

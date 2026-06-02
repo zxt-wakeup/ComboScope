@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 import comboscope.orchestrators.langgraph_flow as langgraph_flow
+from comboscope.orchestrators.langgraph_flow import _validated_agent2_execution_plan
 from comboscope.orchestrators.langgraph_flow import run_forecast_evaluation, run_once
 from comboscope.runtime.doubao_client import LLMCallResult
 
@@ -220,6 +221,7 @@ def _fake_llm() -> SequencedLLM:
     )
 
 
+
 def test_langgraph_flow_fails_fast_without_llm(monkeypatch, fixture_exp: Path, tmp_path: Path, repo_root: Path) -> None:
     monkeypatch.delenv("DOUBAO_API_KEY", raising=False)
     monkeypatch.delenv("DOUBAO_BASE_URL", raising=False)
@@ -371,3 +373,42 @@ def test_run_once_repairs_invalid_agent2_execution_plan(
     build_calls = [call for call in client.calls if call["step"] == "BuildExecutionPlan"]
     assert len(build_calls) == 2
     assert "unsupported placeholders" in build_calls[1]["user_prompt"] or "required data file" in build_calls[1]["user_prompt"]
+
+
+def test_agent2_execution_plan_rejects_trial_id_as_argparse_choice(tmp_path: Path) -> None:
+    experiment = tmp_path / "choice_exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "train.py").write_text(
+        """
+import argparse
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment", choices=["baseline", "exp_02_tweedie"], default="baseline")
+    parser.add_argument("--output_dir")
+    parser.parse_args()
+""",
+        encoding="utf-8",
+    )
+    execution_plan = {
+        "source_entrypoint": "src/train.py",
+        "python_dependencies": [],
+        "required_data_files": [],
+        "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}", "--experiment", "{trial_id}"],
+        "output_contract": {
+            "prediction_path": "prediction.csv",
+            "actual_path": "actual.csv",
+            "prediction_column": "prediction",
+            "actual_column": "actual",
+        },
+    }
+
+    with pytest.raises(ValueError, match="invalid value '\\{trial_id\\}' to --experiment"):
+        _validated_agent2_execution_plan(
+            execution_plan,
+            experiment,
+            {"trial_id": "baseline_trial_06"},
+            {"trial_id": "baseline_trial_06", "output_dir": tmp_path.as_posix()},
+        )

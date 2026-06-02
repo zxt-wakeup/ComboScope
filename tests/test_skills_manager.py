@@ -10,9 +10,11 @@ def test_skills_manager_discovers_forecast_skill_metadata(repo_root):
 
     skills = {skill.name: skill for skill in manager.discover_skills()}
 
-    assert len(skills) == 8
+    assert len(skills) == 9
     assert "forecast-evaluation-analyzer" in skills
+    assert "forecast-trial-codegen" in skills
     assert "prediction 和 actual" in skills["forecast-evaluation-analyzer"].description
+    assert "Agent2" in skills["forecast-trial-codegen"].description
     assert skills["forecast-evaluation-analyzer"].path.name == "SKILL.md"
 
 

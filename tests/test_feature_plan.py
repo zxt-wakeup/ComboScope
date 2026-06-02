@@ -248,3 +248,18 @@ def test_real_experiment_plan_maps_dependency_code_locations_to_trial_copies() -
     plan = generate_real_experiment_plan(hypothesis, "trial_001", "runs/trial_001/code/train.py", context)
 
     assert plan["editable_files"] == ["runs/trial_001/code/train.py", "runs/trial_001/code/features.py"]
+
+
+def test_real_experiment_plan_converts_duplicate_rolling_default_to_cli_variation() -> None:
+    context = {
+        "source_entrypoint": "src/train_forecast.py",
+        "argparse_defaults": {"--rolling_windows": [3, 7]},
+    }
+    hypothesis = yaml.safe_load(_feature_hypothesis_yaml("rolling_3d_7d_avg"))
+    hypothesis["proposed_features"][0]["cli_args"] = []
+
+    plan = generate_real_experiment_plan(hypothesis, "trial_001", "runs/trial_001/code/train.py", context)
+
+    assert plan["changes"][0]["feature_name"] == "extend_rolling_windows_1_3_7"
+    assert plan["changes"][0]["cli_args"] == ["--rolling_windows", "1", "3", "7"]
+    assert plan["candidate_experiments"][0]["experiment_id"] == "exp_extend_rolling_windows_1_3_7"
