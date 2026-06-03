@@ -292,6 +292,12 @@ def _primary_reason(
             "Agent2 特征应用审计未通过：本轮只生成了实验声明或开关，"
             f"没有发现该特征被真实训练代码消费，因此已跳过训练。审计文件：{audit}。"
         )
+    if run_status.get("train_returncode") == "invalid_train_command":
+        error = run_status.get("error") or "train_command 与 trial train.py 的 argparse 契约不匹配"
+        return (
+            f"训练命令校验失败：{error}。本轮未启动训练，"
+            "未产生有效评测指标，因此不能评价该特征效果；需修复 Agent2 CLI 接入后复跑。"
+        )
     if not run_status.get("train_success"):
         code = run_status.get("train_returncode")
         summary = run_status.get("train_failure_summary")

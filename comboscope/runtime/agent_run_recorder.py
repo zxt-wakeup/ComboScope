@@ -92,6 +92,7 @@ class AgentRunRecorder:
         lines.extend(self._artifact_lines(
             [
                 "agent2/agent2_execution_plan.yaml",
+                "agent2/source_evaluation_context.json",
                 "agent2/output_contract.json",
                 "code/train.py",
                 "code/agent2_code_modification.yaml",

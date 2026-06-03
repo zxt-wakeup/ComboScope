@@ -194,6 +194,44 @@ def test_real_feature_hypothesis_uses_llm_generated_candidates_only() -> None:
     assert feature["validation_metrics"] == ["wape", "bias"]
 
 
+def test_real_feature_hypothesis_prompt_declares_top_feature_execution_contract() -> None:
+    client = FakeLLM(_feature_hypothesis_yaml())
+
+    generate_real_feature_hypothesis(
+        {"main_problem": "segment_underestimate", "evidence": ["bias evidence"]},
+        "rules",
+        client,
+    )
+
+    assert "proposed_features[0]" in client.calls[0]["user_prompt"]
+    assert "highest-priority" in client.calls[0]["user_prompt"]
+
+
+def test_real_experiment_plan_selects_highest_priority_candidate_for_any_trial_id() -> None:
+    hypothesis = yaml.safe_load(_feature_hypothesis_yaml("first_priority_feature"))
+    hypothesis["proposed_features"].append(
+        {
+            "action": "add_feature",
+            "feature_name": "lower_priority_feature",
+            "feature_type": "numeric",
+            "cli_args": [],
+            "field_sources": ["date"],
+            "construction": "lower priority feature",
+            "code_locations": ["src/train_forecast.py"],
+            "validation_metrics": ["wape"],
+        }
+    )
+
+    plan = generate_real_experiment_plan(
+        hypothesis,
+        "trial_003",
+        "runs/trial_003/code/train.py",
+        {"source_entrypoint": "src/train_forecast.py"},
+    )
+
+    assert plan["changes"][0]["feature_name"] == "first_priority_feature"
+
+
 def test_real_experiment_plan_carries_source_defined_ask_metric() -> None:
     context = {
         "scenario": "generic_forecast",

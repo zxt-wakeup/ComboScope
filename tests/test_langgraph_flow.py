@@ -412,3 +412,99 @@ def main():
             {"trial_id": "baseline_trial_06"},
             {"trial_id": "baseline_trial_06", "output_dir": tmp_path.as_posix()},
         )
+
+
+def test_source_evaluation_context_infers_window_and_train_eval_end_from_artifact(tmp_path: Path) -> None:
+    experiment = tmp_path / "exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "train.py").write_text(
+        """
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--train_eval_end", "--train-eval-end")
+""",
+        encoding="utf-8",
+    )
+    prediction = tmp_path / "standardized_prediction.csv"
+    prediction.write_text(
+        "ds,id,prediction\n"
+        "2026-05-05,a,1\n"
+        "2026-05-11,b,2\n",
+        encoding="utf-8",
+    )
+    actual = tmp_path / "standardized_actual.csv"
+    actual.write_text(
+        "ds,id,actual\n"
+        "2026-05-05,a,1\n"
+        "2026-05-11,b,2\n",
+        encoding="utf-8",
+    )
+
+    context = langgraph_flow._build_source_evaluation_context(
+        experiment=experiment,
+        artifact_contract={
+            "date_column": "ds",
+            "split_column": "split",
+            "split_value": "test",
+            "source_entrypoint": "src/train.py",
+        },
+        standardized_prediction=prediction,
+        standardized_actual=actual,
+        original_command="",
+    )
+
+    assert context["context_status"] == "resolved"
+    assert context["test_start"] == "2026-05-05"
+    assert context["test_end"] == "2026-05-11"
+    assert context["sample_count"] == 2
+    assert context["preserved_train_args"] == {"--train_eval_end": "20260511"}
+
+
+def test_agent2_execution_plan_inherits_source_evaluation_args(tmp_path: Path) -> None:
+    experiment = tmp_path / "exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "train.py").write_text(
+        """
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output_dir")
+parser.add_argument("--train_eval_end", "--train-eval-end")
+""",
+        encoding="utf-8",
+    )
+    execution_plan = {
+        "source_entrypoint": "src/train.py",
+        "python_dependencies": [],
+        "required_data_files": [],
+        "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
+        "output_contract": {
+            "prediction_path": "prediction.csv",
+            "actual_path": "actual.csv",
+            "prediction_column": "prediction",
+            "actual_column": "actual",
+        },
+    }
+
+    validated = _validated_agent2_execution_plan(
+        execution_plan,
+        experiment,
+        {"trial_id": "trial_001"},
+        {
+            "trial_id": "trial_001",
+            "output_dir": tmp_path.as_posix(),
+            "source_evaluation_context": {
+                "context_status": "resolved",
+                "test_start": "2026-05-05",
+                "test_end": "2026-05-11",
+                "sample_count": 2,
+                "preserved_train_args": {"--train_eval_end": "20260511"},
+            },
+        },
+    )
+
+    assert validated["train_command"][-2:] == ["--train_eval_end", "20260511"]
+    assert validated["source_evaluation_context"]["test_end"] == "2026-05-11"

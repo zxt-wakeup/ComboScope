@@ -5,6 +5,7 @@ import builtins
 import csv
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -86,16 +87,29 @@ def run_real_experiment(
 ) -> dict[str, Any]:
     trial = Path(trial_dir).resolve()
     dirs = _trial_dirs(trial)
+    execution_plan = execution_plan or {}
+    source_evaluation_context = _source_evaluation_context(execution_plan)
+    if source_evaluation_context.get("context_status") == "unresolved":
+        status = _unresolved_evaluation_context_status(trial, dirs, source_evaluation_context, execution_plan)
+        (trial / "run_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+        return status
     wrapper = generate_trial_train_wrapper(plan, experiment_dir, trial, llm_client=llm_client, execution_plan=execution_plan)
     real_outputs = dirs["real_outputs"]
-    execution_plan = execution_plan or {}
     output_contract = _output_contract_from_execution_plan(execution_plan)
     output_contract_path = trial / "output_contract.json"
     write_artifact_contract(output_contract_path, output_contract)
     manifest = _read_input_manifest(dirs["data"] / "input_manifest.json")
-    train_command = _trial_command(plan, experiment_dir, trial, wrapper, execution_plan)
+    train_command_normalizations: list[dict[str, Any]] = []
+    train_command = _trial_command(
+        plan,
+        experiment_dir,
+        trial,
+        wrapper,
+        execution_plan,
+        normalizations_out=train_command_normalizations,
+    )
     feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
-    _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit)
+    _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
     modification_status = _code_modification_status_fields(dirs["code"])
     command_validation_error = _train_command_validation_error(train_command, wrapper, manifest)
     if command_validation_error:
@@ -110,7 +124,9 @@ def run_real_experiment(
             "train_log_path": (dirs["logs"] / "train.log").as_posix(),
             "eval_log_path": (dirs["logs"] / "eval.log").as_posix(),
             "train_command": train_command,
+            "train_command_normalizations": train_command_normalizations,
             "output_contract_path": output_contract_path.as_posix(),
+            **_source_evaluation_status_fields(source_evaluation_context),
             "input_files": manifest.get("copied_files", {}),
             "missing_input_files": manifest.get("missing_input_files", []),
             "failure_stage": "train_command_validation",
@@ -152,7 +168,9 @@ def run_real_experiment(
             "train_log_path": (dirs["logs"] / "train.log").as_posix(),
             "eval_log_path": (dirs["logs"] / "eval.log").as_posix(),
             "train_command": train_command,
+            "train_command_normalizations": train_command_normalizations,
             "output_contract_path": output_contract_path.as_posix(),
+            **_source_evaluation_status_fields(source_evaluation_context),
             "input_files": manifest.get("copied_files", {}),
             "missing_input_files": manifest.get("missing_input_files", []),
             "failure_stage": "agent2_code_generation",
@@ -191,7 +209,9 @@ def run_real_experiment(
             "data_manifest_path": (dirs["data"] / "input_manifest.json").as_posix(),
             "train_log_path": (dirs["logs"] / "train.log").as_posix(),
             "train_command": train_command,
+            "train_command_normalizations": train_command_normalizations,
             "output_contract_path": output_contract_path.as_posix(),
+            **_source_evaluation_status_fields(source_evaluation_context),
             "input_files": manifest.get("copied_files", {}),
             "missing_input_files": missing_input_files,
             "failure_stage": "prepare_inputs",
@@ -219,9 +239,17 @@ def run_real_experiment(
     for attempt_index in range(1, AGENT2_BACKTEST_REPAIR_MAX_ATTEMPTS + 2):
         if attempt_index > 1:
             _clean_backtest_outputs(dirs)
-            train_command = _trial_command(plan, experiment_dir, trial, wrapper, execution_plan)
+            train_command_normalizations = []
+            train_command = _trial_command(
+                plan,
+                experiment_dir,
+                trial,
+                wrapper,
+                execution_plan,
+                normalizations_out=train_command_normalizations,
+            )
             feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
-            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit)
+            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
             modification_status = _code_modification_status_fields(dirs["code"])
         status = _run_agent2_backtest_once(
             trial=trial,
@@ -232,8 +260,10 @@ def run_real_experiment(
             output_contract=output_contract,
             output_contract_path=output_contract_path,
             train_command=train_command,
+            train_command_normalizations=train_command_normalizations,
             feature_audit=feature_audit,
             modification_status=modification_status,
+            source_evaluation_context=source_evaluation_context,
             attempt_index=attempt_index,
             repair_used=backtest_repair_used,
             previous_attempts=backtest_attempts,
@@ -256,7 +286,7 @@ def run_real_experiment(
         )
         if repair.get("code_generation_success") is not True:
             feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
-            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit)
+            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
             modification_status = _code_modification_status_fields(dirs["code"])
             status.update(
                 {
@@ -285,8 +315,10 @@ def _run_agent2_backtest_once(
     output_contract: dict[str, Any],
     output_contract_path: Path,
     train_command: list[str],
+    train_command_normalizations: list[dict[str, Any]],
     feature_audit: dict[str, Any],
     modification_status: dict[str, Any],
+    source_evaluation_context: dict[str, Any],
     attempt_index: int,
     repair_used: bool,
     previous_attempts: list[dict[str, Any]],
@@ -315,7 +347,9 @@ def _run_agent2_backtest_once(
         "train_log_path": train_log_path.as_posix(),
         "eval_log_path": (dirs["logs"] / "eval.log").as_posix(),
         "train_command": train_command,
+        "train_command_normalizations": train_command_normalizations,
         "output_contract_path": output_contract_path.as_posix(),
+        **_source_evaluation_status_fields(source_evaluation_context),
         "input_files": manifest.get("copied_files", {}),
         "missing_input_files": [],
         "failure_stage": None if train.returncode == 0 else "train_process",
@@ -369,6 +403,71 @@ def _run_agent2_backtest_once(
         *previous_attempts,
         _backtest_attempt_summary(status, attempt_index),
     ]
+    return status
+
+
+def _source_evaluation_context(execution_plan: dict[str, Any]) -> dict[str, Any]:
+    context = execution_plan.get("source_evaluation_context") if isinstance(execution_plan, dict) else {}
+    return context if isinstance(context, dict) else {}
+
+
+def _source_evaluation_status_fields(source_evaluation_context: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_evaluation_context": source_evaluation_context,
+        "preserved_train_args": source_evaluation_context.get("preserved_train_args", {})
+        if isinstance(source_evaluation_context, dict)
+        else {},
+    }
+
+
+def _unresolved_evaluation_context_status(
+    trial: Path,
+    dirs: dict[str, Path],
+    source_evaluation_context: dict[str, Any],
+    execution_plan: dict[str, Any],
+) -> dict[str, Any]:
+    output_contract_path = trial / "output_contract.json"
+    output_contract = _output_contract_from_execution_plan(execution_plan)
+    write_artifact_contract(output_contract_path, output_contract)
+    reason = source_evaluation_context.get("unresolved_reason") or "source evaluation context is unresolved"
+    status = {
+        "train_success": False,
+        "eval_success": False,
+        "train_returncode": "evaluation_context_unresolved",
+        "eval_returncode": None,
+        "generated_train_path": "",
+        "real_output_dir": dirs["real_outputs"].as_posix(),
+        "data_manifest_path": (dirs["data"] / "input_manifest.json").as_posix(),
+        "train_log_path": (dirs["logs"] / "train.log").as_posix(),
+        "eval_log_path": (dirs["logs"] / "eval.log").as_posix(),
+        "train_command": [],
+        "output_contract_path": output_contract_path.as_posix(),
+        "input_files": {},
+        "missing_input_files": [],
+        "failure_stage": "evaluation_context_unresolved",
+        "error": reason,
+        "feature_application_success": False,
+        "feature_application_audit_success": False,
+        "feature_application_audit_path": "",
+        "agent2_backtest_success": False,
+        "agent2_backtest_attempts": [],
+        "agent2_backtest_repair_used": False,
+        "agent2_code_generation_success": False,
+        "agent2_code_generation_failure_reason": reason,
+        "agent2_failure_categories": ["evaluation_context_unresolved"],
+        "agent2_normalized_rejections": [{"path": "", "reason": reason, "category": "evaluation_context_unresolved"}],
+        **_source_evaluation_status_fields(source_evaluation_context),
+    }
+    (dirs["logs"] / "train.log").write_text(
+        "train skipped because source evaluation context is unresolved\n" + reason + "\n",
+        encoding="utf-8",
+    )
+    (dirs["logs"] / "eval.log").write_text(
+        "evaluation skipped because source evaluation context is unresolved\n" + reason + "\n",
+        encoding="utf-8",
+    )
+    shutil.copy2(dirs["logs"] / "train.log", trial / "train.log")
+    shutil.copy2(dirs["logs"] / "eval.log", trial / "eval.log")
     return status
 
 
@@ -537,8 +636,9 @@ def _agent2_backtest_repair_prompt(
     failed_status: dict[str, Any],
     raw_output_dir: Path,
 ) -> str:
+    primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版 trial/code 已通过路径、compile、runtime call contract 静态校验，但最小回测训练或输出标准化失败。请根据完整源码和日志修复，并首选返回完整目标文件 files 包。",
+        "task": "上一版 trial/code 已通过路径、compile、runtime call contract 静态校验，但最小回测训练或输出标准化失败。请修复 selected_feature_actions 对应完整建议的运行问题，并首选返回完整目标文件 files 包。",
         "preferred_yaml_schema": {
             "files": [{"path": "train.py", "content": "<完整修复后的目标文件源码>"}],
             "change_summary": "what runtime/standardization failure was fixed",
@@ -549,10 +649,12 @@ def _agent2_backtest_repair_prompt(
             "Only modify copied files under trial code/; path must be basename.",
             "Do not modify labels, data split, metrics, model family, loss/objective, or original experiment source.",
             "Preserve train.py as the single process entrypoint.",
+            "Preserve every action in selected_feature_actions; do not drop a coordinated feature action while repairing runtime errors.",
             "Fix the concrete runtime or output-contract error from train_log/eval_log; do not regenerate an unrelated pipeline.",
             "Return YAML only, without Markdown.",
         ],
-        "primary_feature_change": (_agent2_primary_feature_changes(plan) or [{}])[0],
+        "selected_feature_actions": primary_changes,
+        "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "agent2_execution_plan": execution_plan,
         "source_locator": _compact_agent2_source_locator(locator),
@@ -708,17 +810,16 @@ def _normalize_experiment_plan_for_trial(plan: dict[str, Any], source_text: str,
 
 
 def _agent2_primary_feature_changes(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    """Agent2 runs one focused feature experiment for the current trial."""
+    """Agent2 runs the complete selected highest-priority feature experiment."""
     changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
     if changes:
-        return [dict(changes[0])]
+        return [dict(change) for change in changes]
 
     candidates = [item for item in plan.get("candidate_experiments", []) or [] if isinstance(item, dict)]
     candidates_with_actions = [item for item in candidates if isinstance(item.get("feature_actions"), list) and item["feature_actions"]]
     if candidates_with_actions:
         top = min(candidates_with_actions, key=lambda item: _candidate_priority(item))
-        first_action = next((action for action in top.get("feature_actions", []) if isinstance(action, dict)), None)
-        return [dict(first_action)] if first_action else []
+        return [dict(action) for action in top.get("feature_actions", []) if isinstance(action, dict)]
 
     return []
 
@@ -916,17 +1017,7 @@ def _normalize_plan_editable_files(
 def _feature_cli_args(plan: dict[str, Any]) -> list[str]:
     args: list[str] = []
     for change in plan.get("changes", []):
-        if change.get("cli_args"):
-            args.extend(str(item) for item in change["cli_args"])
-        elif change.get("cli_flag"):
-            flag = str(change["cli_flag"])
-            enabled = change.get("enabled", not str(change.get("action", "")).startswith("remove"))
-            if enabled:
-                args.append(flag)
-            elif flag.startswith("--enable-"):
-                args.append("--no-enable-" + flag[len("--enable-") :])
-            else:
-                args.append(flag)
+        args.extend(_change_cli_args(change))
     return args
 
 
@@ -951,6 +1042,7 @@ def _trial_command(
     wrapper: Path,
     execution_plan: dict[str, Any],
     resource_context: dict[str, Any] | None = None,
+    normalizations_out: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     experiment = Path(experiment_dir).resolve()
     python_bin = experiment / ".venv" / "bin" / "python"
@@ -979,9 +1071,206 @@ def _trial_command(
     if Path(command[0]).name.startswith("python") and len(command) > 1 and command[1] in {"train.py", "./train.py"}:
         command[1] = wrapper.as_posix()
     source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
+    command = _apply_preserved_train_args(command, source_text, execution_plan)
     command = _merge_plan_cli_args(command, plan, source_text)
     resource_context = resource_context or _read_input_manifest(_trial_dirs(trial)["data"] / "input_manifest.json")
-    return _apply_declared_resource_cli_args(command, source_text, resource_context)
+    command = _apply_declared_resource_cli_args(command, source_text, resource_context)
+    command, normalizations = _normalize_train_command_argv(command, source_text)
+    if normalizations_out is not None:
+        normalizations_out.extend(normalizations)
+    return command
+
+
+def _normalize_train_command_argv(command: list[str], source_text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    tokens, shell_records = _split_cli_shell_tokens([str(item) for item in command])
+    tokens, argparse_records = _normalize_argparse_tokens(tokens, source_text)
+    return tokens, shell_records + argparse_records
+
+
+def _normalize_cli_args_for_source(source_text: str, args: list[str]) -> list[str]:
+    tokens, _ = _split_cli_shell_tokens([str(item) for item in args])
+    tokens, _ = _normalize_argparse_tokens(tokens, source_text)
+    return tokens
+
+
+def _change_cli_args(change: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    if change.get("cli_args"):
+        args.extend(_split_cli_shell_tokens([str(item) for item in change.get("cli_args", [])])[0])
+    elif change.get("cli_flag"):
+        flag = str(change["cli_flag"])
+        enabled = change.get("enabled", not str(change.get("action", "")).startswith("remove"))
+        if enabled:
+            args.append(flag)
+        elif flag.startswith("--enable-"):
+            args.append("--no-enable-" + flag[len("--enable-") :])
+        else:
+            args.append(flag)
+    return args
+
+
+def _split_cli_shell_tokens(args: list[str]) -> tuple[list[str], list[dict[str, Any]]]:
+    tokens: list[str] = []
+    records: list[dict[str, Any]] = []
+    for raw in args:
+        text = str(raw)
+        if text.lstrip().startswith("--") and any(ch.isspace() for ch in text):
+            try:
+                parts = shlex.split(text)
+            except ValueError:
+                parts = [text]
+            if len(parts) > 1 and parts[0].startswith("--"):
+                tokens.extend(parts)
+                records.append({"kind": "split_shell_cli_token", "original": text, "replacement": parts})
+                continue
+        tokens.append(text)
+    return tokens, records
+
+
+def _normalize_argparse_tokens(tokens: list[str], source_text: str) -> tuple[list[str], list[dict[str, Any]]]:
+    spec = _argparse_command_spec(source_text)
+    flags = spec.get("flags", {})
+    if not flags:
+        return tokens, []
+    normalized: list[str] = []
+    records: list[dict[str, Any]] = []
+    index = 0
+    while index < len(tokens):
+        item = str(tokens[index])
+        if not item.startswith("--") or item == "--":
+            normalized.append(item)
+            index += 1
+            continue
+        flag, inline_value = _split_inline_flag_value(item)
+        supported = _argparse_supported_flag(flags, flag)
+        arg_spec = flags.get(supported or "")
+        output_flag = supported or flag
+        if supported and supported != flag:
+            records.append({"kind": "normalize_flag_spelling", "original": flag, "replacement": supported})
+        if inline_value is not None:
+            values = _normalize_argparse_value_tokens(output_flag, inline_value, arg_spec, records)
+            normalized.extend([output_flag, *values])
+            index += 1
+            continue
+        normalized.append(output_flag)
+        index += 1
+        if not arg_spec or not _argparse_spec_accepts_values(arg_spec):
+            continue
+        if not _argparse_spec_accepts_multiple_values(arg_spec):
+            continue
+        while index < len(tokens) and not str(tokens[index]).startswith("--"):
+            value = str(tokens[index])
+            normalized.extend(_normalize_argparse_value_tokens(output_flag, value, arg_spec, records))
+            index += 1
+    return normalized, records
+
+
+def _normalize_argparse_value_tokens(
+    flag: str,
+    value: str,
+    arg_spec: dict[str, Any] | None,
+    records: list[dict[str, Any]],
+) -> list[str]:
+    if not arg_spec:
+        return [value]
+    value_type = str(arg_spec.get("type") or "")
+    if value_type not in {"int", "builtins.int", "float", "builtins.float"}:
+        return [value]
+    if not _argparse_spec_accepts_multiple_values(arg_spec):
+        return [value]
+    clean = _strip_cli_value_quotes(value)
+    if "," not in clean:
+        return [clean]
+    parts = [part.strip() for part in clean.split(",")]
+    if not parts or any(part == "" for part in parts):
+        return [clean]
+    records.append({"kind": "split_csv_numeric_list", "flag": flag, "original": value, "replacement": parts})
+    return parts
+
+
+def _split_inline_flag_value(item: str) -> tuple[str, str | None]:
+    if item.startswith("--") and "=" in item:
+        flag, value = item.split("=", 1)
+        return flag, value
+    return item, None
+
+
+def _strip_cli_value_quotes(value: str) -> str:
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        return text[1:-1]
+    return text
+
+
+def _argparse_supported_flag(flags: dict[str, dict[str, Any]], flag: str) -> str | None:
+    if flag in flags:
+        return flag
+    if flag.startswith("--no-"):
+        for variant in _flag_variants("--" + flag[len("--no-") :]):
+            negative = "--no-" + variant[2:]
+            if negative in flags:
+                return negative
+    for variant in _flag_variants(flag):
+        if variant in flags:
+            return variant
+    return None
+
+
+def _argparse_spec_accepts_values(arg_spec: dict[str, Any]) -> bool:
+    action = str(arg_spec.get("action") or "store")
+    return action.split(".")[-1] not in {
+        "store_true",
+        "store_false",
+        "store_const",
+        "append_const",
+        "count",
+        "help",
+        "version",
+        "BooleanOptionalAction",
+    }
+
+
+def _argparse_spec_accepts_multiple_values(arg_spec: dict[str, Any]) -> bool:
+    nargs = arg_spec.get("nargs")
+    if isinstance(nargs, int):
+        return nargs > 1
+    return str(nargs) in {"*", "+"}
+
+
+def _apply_preserved_train_args(command: list[str], source_text: str, execution_plan: dict[str, Any]) -> list[str]:
+    source_context = _source_evaluation_context(execution_plan)
+    preserved = source_context.get("preserved_train_args") if isinstance(source_context, dict) else {}
+    if not isinstance(preserved, dict) or not preserved:
+        return command
+    merged = list(command)
+    for raw_flag, raw_value in preserved.items():
+        flag = str(raw_flag)
+        value = str(raw_value)
+        supported = _supported_arg_spelling(source_text, flag)
+        if supported is None:
+            continue
+        merged = _replace_or_append_command_flag(merged, supported, value, source_text)
+    return merged
+
+
+def _replace_or_append_command_flag(command: list[str], flag: str, value: str, source_text: str) -> list[str]:
+    merged: list[str] = []
+    index = 0
+    replaced = False
+    variants = set(_flag_variants(flag))
+    while index < len(command):
+        item = str(command[index])
+        supported_item = _supported_arg_spelling(source_text, item) if item.startswith("--") else None
+        if item in variants or supported_item == flag:
+            merged.extend([item, value])
+            replaced = True
+            index += 2 if index + 1 < len(command) and not str(command[index + 1]).startswith("--") else 1
+            continue
+        merged.append(item)
+        index += 1
+    if not replaced:
+        merged.extend([flag, value])
+    return merged
 
 
 def _apply_declared_resource_cli_args(
@@ -1085,9 +1374,9 @@ def _train_command_validation_error(command: list[str], wrapper: Path, resource_
         if str(item).endswith(".py"):
             return "train_command must not pass dependency Python files as extra positional scripts; train.py imports them"
     source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
-    choice_error = _train_command_argparse_choice_error(command, source_text)
-    if choice_error:
-        return choice_error
+    argparse_error = _train_command_argparse_contract_error(command, source_text)
+    if argparse_error:
+        return argparse_error
     return _train_command_resource_path_error(command, wrapper, source_text, resource_context)
 
 
@@ -1149,6 +1438,106 @@ def _command_flag_values(command: list[str], source_text: str) -> dict[str, str]
     return values
 
 
+def _train_command_argparse_contract_error(command: list[str], source_text: str) -> str:
+    argparse_spec = _argparse_command_spec(source_text)
+    flags = argparse_spec.get("flags", {})
+    if not flags:
+        return ""
+    allow_unknown = bool(argparse_spec.get("allow_unknown_args"))
+    index = 2 if len(command) >= 2 and not str(command[0]).startswith("--") else 0
+    while index < len(command):
+        item = str(command[index])
+        if item == "--":
+            break
+        if not item.startswith("--"):
+            index += 1
+            continue
+        flag, inline_value = _split_inline_flag_value(item)
+        supported = _argparse_supported_flag(flags, flag)
+        if supported is None:
+            if allow_unknown:
+                index += 1
+                if inline_value is None and index < len(command) and not str(command[index]).startswith("--"):
+                    index += 1
+                continue
+            return f"train_command passes unsupported argument {flag}; generated train.py does not define it"
+        arg_spec = flags[supported]
+        if not _argparse_spec_accepts_values(arg_spec):
+            if inline_value is not None:
+                return f"train_command passes unexpected value {inline_value!r} to flag argument {supported}"
+            index += 1
+            continue
+        values, next_index, arity_error = _collect_argparse_values(command, index, inline_value, supported, arg_spec)
+        if arity_error:
+            return arity_error
+        for value in values:
+            value_error = _argparse_value_contract_error(supported, value, arg_spec)
+            if value_error:
+                return value_error
+        index = next_index
+    return ""
+
+
+def _collect_argparse_values(
+    command: list[str],
+    index: int,
+    inline_value: str | None,
+    flag: str,
+    arg_spec: dict[str, Any],
+) -> tuple[list[str], int, str]:
+    if inline_value is not None:
+        return [inline_value], index + 1, ""
+    nargs = arg_spec.get("nargs")
+    value_index = index + 1
+    if nargs is None:
+        if value_index >= len(command) or str(command[value_index]).startswith("--"):
+            return [], value_index, f"train_command missing value for {flag}"
+        return [str(command[value_index])], value_index + 1, ""
+    if nargs == "?":
+        if value_index < len(command) and not str(command[value_index]).startswith("--"):
+            return [str(command[value_index])], value_index + 1, ""
+        return [], value_index, ""
+    if nargs in {"*", "+"}:
+        values: list[str] = []
+        while value_index < len(command) and not str(command[value_index]).startswith("--"):
+            values.append(str(command[value_index]))
+            value_index += 1
+        if nargs == "+" and not values:
+            return [], value_index, f"train_command missing one or more values for {flag}"
+        return values, value_index, ""
+    if isinstance(nargs, int):
+        values = []
+        while value_index < len(command) and len(values) < nargs and not str(command[value_index]).startswith("--"):
+            values.append(str(command[value_index]))
+            value_index += 1
+        if len(values) != nargs:
+            return values, value_index, f"train_command expected {nargs} value(s) for {flag}; got {len(values)}"
+        return values, value_index, ""
+    if value_index >= len(command) or str(command[value_index]).startswith("--"):
+        return [], value_index, f"train_command missing value for {flag}"
+    return [str(command[value_index])], value_index + 1, ""
+
+
+def _argparse_value_contract_error(flag: str, value: str, arg_spec: dict[str, Any]) -> str:
+    clean = _strip_cli_value_quotes(value)
+    value_type = str(arg_spec.get("type") or "")
+    converted: Any = clean
+    if value_type in {"int", "builtins.int"}:
+        try:
+            converted = int(clean)
+        except ValueError:
+            return f"train_command passes invalid int value {value!r} to {flag}"
+    elif value_type in {"float", "builtins.float"}:
+        try:
+            converted = float(clean)
+        except ValueError:
+            return f"train_command passes invalid float value {value!r} to {flag}"
+    choices = {str(item) for item in arg_spec.get("choices", set()) or set()}
+    if choices and clean not in choices and str(converted) not in choices:
+        return f"train_command passes invalid value {value!r} to {flag}; allowed choices are {sorted(choices)}"
+    return ""
+
+
 def _train_command_argparse_choice_error(command: list[str], source_text: str) -> str:
     choices = _argparse_choice_flags(source_text)
     if not choices:
@@ -1172,6 +1561,124 @@ def _train_command_argparse_choice_error(command: list[str], source_text: str) -
             )
         index = value_index + 1
     return ""
+
+
+def _argparse_command_spec(source_text: str) -> dict[str, Any]:
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return {"flags": {}, "allow_unknown_args": False}
+    flags: dict[str, dict[str, Any]] = {}
+    uses_parse_args = False
+    uses_parse_known_args = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        call_name = _call_name(node.func).split(".")[-1]
+        if call_name == "parse_args":
+            uses_parse_args = True
+        elif call_name == "parse_known_args":
+            uses_parse_known_args = True
+        if call_name != "add_argument":
+            continue
+        arg_flags = [
+            str(arg.value)
+            for arg in node.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and str(arg.value).startswith("--")
+        ]
+        if not arg_flags:
+            continue
+        action = _argparse_action_from_call(node)
+        spec = {
+            "flags": arg_flags,
+            "dest": _argparse_dest_from_call(node, arg_flags),
+            "type": _argparse_type_from_call(node),
+            "nargs": _argparse_nargs_from_call(node),
+            "action": action,
+            "choices": _literal_choices_from_call(node),
+            "default": _argparse_default_from_call(node),
+            "line": getattr(node, "lineno", 0),
+        }
+        for flag in _argparse_aliases_for_action(arg_flags, action):
+            flags[flag] = spec
+    return {
+        "flags": flags,
+        "allow_unknown_args": uses_parse_known_args and not uses_parse_args,
+    }
+
+
+def _argparse_aliases_for_action(arg_flags: list[str], action: str) -> list[str]:
+    aliases = list(arg_flags)
+    if action.split(".")[-1] == "BooleanOptionalAction":
+        for flag in arg_flags:
+            if flag.startswith("--") and not flag.startswith("--no-"):
+                aliases.append("--no-" + flag[2:])
+    return list(dict.fromkeys(aliases))
+
+
+def _argparse_dest_from_call(node: ast.Call, arg_flags: list[str]) -> str:
+    dest_node = _argparse_keyword_node(node, "dest")
+    if isinstance(dest_node, ast.Constant) and isinstance(dest_node.value, str):
+        return dest_node.value
+    flag = next((item for item in arg_flags if not item.startswith("--no-")), arg_flags[0])
+    body = flag[5:] if flag.startswith("--no-") else flag[2:]
+    return body.replace("-", "_")
+
+
+def _argparse_type_from_call(node: ast.Call) -> str:
+    value = _argparse_keyword_node(node, "type")
+    if value is None:
+        return ""
+    if isinstance(value, ast.Name):
+        return value.id
+    if isinstance(value, ast.Attribute):
+        return _call_name(value)
+    if isinstance(value, ast.Constant) and value.value is not None:
+        return str(value.value)
+    if isinstance(value, ast.Call):
+        return _call_name(value.func)
+    return _node_snippet(value)
+
+
+def _argparse_action_from_call(node: ast.Call) -> str:
+    value = _argparse_keyword_node(node, "action")
+    if value is None:
+        return "store"
+    if isinstance(value, ast.Constant) and value.value is not None:
+        return str(value.value)
+    if isinstance(value, (ast.Name, ast.Attribute)):
+        return _call_name(value)
+    return _node_snippet(value)
+
+
+def _argparse_nargs_from_call(node: ast.Call) -> str | int | None:
+    value = _argparse_keyword_node(node, "nargs")
+    if value is None:
+        return None
+    try:
+        parsed = ast.literal_eval(value)
+    except Exception:
+        return _node_snippet(value)
+    if isinstance(parsed, (str, int)):
+        return parsed
+    return str(parsed)
+
+
+def _argparse_default_from_call(node: ast.Call) -> Any:
+    value = _argparse_keyword_node(node, "default")
+    if value is None:
+        return None
+    try:
+        return ast.literal_eval(value)
+    except Exception:
+        return _node_snippet(value)
+
+
+def _argparse_keyword_node(node: ast.Call, name: str) -> ast.AST | None:
+    for keyword in node.keywords:
+        if keyword.arg == name:
+            return keyword.value
+    return None
 
 
 def _argparse_choice_flags(source_text: str) -> dict[str, set[str]]:
@@ -1225,6 +1732,7 @@ def _supported_flag_values(source_text: str, pairs: list[tuple[str, str]], *, re
 
 
 def _filter_supported_args(source_text: str, args: list[str]) -> list[str]:
+    args = _normalize_cli_args_for_source(source_text, args)
     filtered: list[str] = []
     index = 0
     while index < len(args):
@@ -1473,13 +1981,16 @@ def _code_modification_status_fields(code_dir: Path) -> dict[str, Any]:
 
 def _audit_single_feature_application(change: dict[str, Any], code_files: list[Path], wrapper: Path) -> dict[str, Any]:
     feature_name = str(change.get("feature_name") or "").strip()
-    cli_args = [str(item) for item in change.get("cli_args", []) if str(item).startswith("--")]
-    if change.get("cli_flag"):
-        cli_args.append(str(change["cli_flag"]))
-    cli_args = list(dict.fromkeys(cli_args))
-    cli_dests = _feature_cli_dest_names(cli_args)
     wrapper_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
-    parsed_flags = [flag for flag in (_supported_arg_spelling(wrapper_text, arg) for arg in cli_args) if flag]
+    cli_args = _normalize_cli_args_for_source(wrapper_text, _change_cli_args(change))
+    cli_arg_flags = [str(item) for item in cli_args if str(item).startswith("--")]
+    if change.get("cli_flag"):
+        flag = str(change["cli_flag"])
+        if flag not in cli_arg_flags:
+            cli_arg_flags.append(flag)
+    cli_arg_flags = list(dict.fromkeys(cli_arg_flags))
+    cli_dests = _feature_cli_dest_names(cli_arg_flags)
+    parsed_flags = [flag for flag in (_supported_arg_spelling(wrapper_text, arg) for arg in cli_arg_flags) if flag]
     evidence: list[dict[str, Any]] = []
 
     if parsed_flags and cli_dests:
@@ -2525,7 +3036,7 @@ def _try_apply_deterministic_feature_patch(
 
 def _existing_cli_fast_path(code_dir: Path, wrapper: Path, plan: dict[str, Any]) -> dict[str, Any] | None:
     changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
-    cli_changes = [change for change in changes if any(str(item).startswith("--") for item in change.get("cli_args", []) or [])]
+    cli_changes = [change for change in changes if any(str(item).startswith("--") for item in _change_cli_args(change))]
     if not cli_changes or len(cli_changes) != len(changes):
         return None
     if _entrypoint_unresolved_global_calls(wrapper):
@@ -2535,7 +3046,7 @@ def _existing_cli_fast_path(code_dir: Path, wrapper: Path, plan: dict[str, Any])
         code_files.insert(0, wrapper)
     enabled_features: list[str] = []
     for change in cli_changes:
-        cli_args = [str(item) for item in change.get("cli_args", []) or [] if str(item).startswith("--")]
+        cli_args = [str(item) for item in _change_cli_args(change) if str(item).startswith("--")]
         if not cli_args:
             return None
         feature = _audit_single_feature_application(change, code_files, wrapper)
@@ -2945,7 +3456,7 @@ def _build_agent2_source_locator(code_dir: Path, plan: dict[str, Any], execution
     cli_dests = {
         dest.lower()
         for change in feature_changes
-        for dest in _feature_cli_dest_names([str(item) for item in change.get("cli_args", []) or []])
+        for dest in _feature_cli_dest_names([str(item) for item in _change_cli_args(change) if str(item).startswith("--")])
     }
     plan_locations = {
         Path(str(location)).name
@@ -3130,7 +3641,7 @@ def _locator_cli_consumption_evidence(code_dir: Path, feature_changes: list[dict
     cli_dests = [
         dest
         for change in feature_changes
-        for dest in _feature_cli_dest_names([str(item) for item in change.get("cli_args", []) or [] if str(item).startswith("--")])
+        for dest in _feature_cli_dest_names([str(item) for item in _change_cli_args(change) if str(item).startswith("--")])
     ]
     if not cli_dests:
         return []
@@ -3153,7 +3664,7 @@ def _locator_fast_path_candidates(code_dir: Path, feature_changes: list[dict[str
                     "available": _code_dir_mentions(code_dir, ["generate_rolling_features", "build_features"]),
                 }
             )
-        if any(str(item).startswith("--") for item in change.get("cli_args", []) or []):
+        if any(str(item).startswith("--") for item in _change_cli_args(change)):
             candidates.append(
                 {
                     "feature_name": change.get("feature_name"),
@@ -3350,9 +3861,9 @@ def _agent2_planning_prompt(
     locator: dict[str, Any],
     context_pack: dict[str, Any],
 ) -> str:
-    primary_change = _agent2_primary_feature_changes(plan)
+    primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "基于 context_pack 中 trial/code 的完整 Python 源码，自行判断为实现 primary_feature_change 需要修改哪些 trial 副本文件/函数。不要写代码，不要处理其它候选建议。",
+        "task": "基于 context_pack 中 trial/code 的完整 Python 源码，自行判断为完整实现 selected_feature_actions 需要修改哪些 trial 副本文件/函数。不要写代码，不要处理其它候选建议。",
         "required_yaml_schema": {
             "change_plan": [
                 {"path": "train.py or util.py", "functions": ["main", "build_features"], "reason": "why this file/function is the correct edit target"},
@@ -3363,7 +3874,13 @@ def _agent2_planning_prompt(
             "notes": ["short rationale"],
         },
         "trial_codegen_rules": _agent2_codegen_skill_rules(),
-        "primary_feature_change": primary_change[0] if primary_change else {},
+        "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
+        "hard_boundaries": [
+            "Only edit feature construction, model feature inputs, or explicit model experiment parameters required by selected_feature_actions.",
+            "Do not change evaluation windows, split_data, train_eval_end/defaults, valid_days/test_days, label, metric, output filtering, standardization, or output contract.",
+        ],
+        "selected_feature_actions": primary_changes,
+        "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "agent2_execution_plan": execution_plan,
         "source_locator": _compact_agent2_source_locator(locator),
@@ -3382,9 +3899,9 @@ def _agent2_codegen_prompt(
     repair_guidance: dict[str, Any] | None = None,
     compact: bool,
 ) -> str:
-    primary_change = _agent2_primary_feature_changes(plan)
+    primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "只实现 primary_feature_change。基于 context_pack 中 trial/code 的完整源码选择修改文件，首选返回完整目标文件 files 包；不要实现其它候选建议或重写训练流程。",
+        "task": "完整实现 selected_feature_actions 中的所有动作。基于 context_pack 中 trial/code 的完整源码选择修改文件，首选返回完整目标文件 files 包；不要实现其它候选建议或重写训练流程。",
         "preferred_yaml_schema": {
             "files": [
                 {
@@ -3422,7 +3939,8 @@ def _agent2_codegen_prompt(
             "Use the complete source in context_pack.files[].source plus train_entrypoints, reachable_dependency_functions, signature_constraints, existing_cli_args, cli_consumption_evidence, and fast_path_candidates before choosing an edit target.",
             "fast_path_candidates are hints only; do not invent new deterministic business templates from them.",
             "Make the smallest source change that is likely to pass the current train_command and output_contract, but return the full modified target file when using files.",
-            "Implement only primary_feature_change; ignore lower-priority candidate_experiments and extra suggested features.",
+            "Implement every action in selected_feature_actions; ignore lower-priority candidate_experiments and extra suggested features.",
+            "If selected_feature_actions contains multiple coordinated actions, wire all of them into the reachable training path or explain only through executable code evidence why a source-supported CLI action needs no code edit.",
             "Use existing function parameters such as label_col, target_col, date_col, id_cols, group_cols, or args instead of hardcoding evaluation-output column names when source code already provides these parameters.",
             "Do not map natural-language recommendations to broad function rewrites; make the smallest executable edit that implements the requested behavior.",
             "Do not rewrite the full training pipeline.",
@@ -3434,7 +3952,7 @@ def _agent2_codegen_prompt(
             "If editing only util.py or another dependency, verify train.py imports and calls the changed function path.",
             "train.py is the only process entrypoint; util.py and other dependencies must be reached by local imports/calls, not executed as separate scripts.",
             "Only modify train.py for feature wiring, trial default paths, argparse/preset/default switches, or output path handling.",
-            "Do not change labels, data split, metric definitions, model family, loss/objective, cleaning, category maps, output writing, or logging unless the user explicitly approved it.",
+            "Do not change evaluation dates/windows, split_data, train_eval_end/defaults, valid_days/test_days, labels, metrics, output filtering, standardization, output_contract semantics, model family, loss/objective, cleaning, category maps, output writing, or logging unless the user explicitly approved it.",
             "replace_function content must preserve the original function signature, existing keyword calls, defaults, and return arity.",
             "Prefer inserting the new feature near the existing feature construction path instead of rewriting unrelated training logic.",
             "Feature column or helper names should include feature_name or a clear token derived from it so audit can find executable evidence.",
@@ -3443,9 +3961,11 @@ def _agent2_codegen_prompt(
         "trial_codegen_rules": _agent2_codegen_skill_rules(
             (repair_guidance or {}).get("failure_categories", []) if isinstance(repair_guidance, dict) else []
         ),
-        "primary_feature_change": primary_change[0] if primary_change else {},
+        "selected_feature_actions": primary_changes,
+        "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "agent2_execution_plan": execution_plan,
+        "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
         "llm_change_plan": llm_change_plan,
         "repair_guidance_from_previous_failures": repair_guidance or {},
         "source_locator": _compact_agent2_source_locator(locator),
@@ -3462,14 +3982,15 @@ def _agent2_repair_prompt(
     failure_history: list[dict[str, Any]],
 ) -> str:
     repair_guidance = _agent2_repair_guidance(failure_history, locator, plan)
-    primary_change = _agent2_primary_feature_changes(plan)
+    primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复 primary_feature_change，首选返回修复后的完整目标文件 files 包。",
+        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复 selected_feature_actions 对应的完整建议，首选返回修复后的完整目标文件 files 包。",
         "repair_priorities": [
             "If failure mentions unsupported edit type, every edits item must include one accepted edit type; prefer narrow edits.",
             "If failure mentions signature incompatible, preserve every original parameter and existing keyword call.",
             "If failure mentions runtime call contract, fix the exact helper/function call so required parameters are passed and unknown keywords are removed.",
             "If failure mentions no executable evidence, construct or consume a real feature column/helper/CLI path containing the requested feature token.",
+            "If failure mentions evaluation_scope_modified, revert any change to split/evaluation windows/label/metric/output standardization and only edit feature/model-input code.",
             "If failure says evidence is not reachable from train.py, modify train.py or the dependency call chain so train.py imports and calls the changed path.",
             "If audit did not recognize a new feature column, use a direct or traceable column name containing the feature token, such as feature_col = f'{feature_name}_...' followed by df[feature_col] = ...",
             "If a helper was added, call it from an existing train or feature-building path.",
@@ -3486,7 +4007,9 @@ def _agent2_repair_prompt(
         "accepted_edit_types": _agent2_edit_types_for_prompt(),
         "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
         "trial_codegen_rules": _agent2_codegen_skill_rules(repair_guidance.get("failure_categories", [])),
-        "primary_feature_change": primary_change[0] if primary_change else {},
+        "source_evaluation_context": (context_pack or {}).get("source_evaluation_context", {}),
+        "selected_feature_actions": primary_changes,
+        "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "source_locator": _compact_agent2_source_locator(locator),
         "repair_guidance": repair_guidance,
@@ -3524,6 +4047,11 @@ def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> 
         reference_path = skill_dir / "references" / filename
         if reference_path.exists():
             sections.append(_truncate(reference_path.read_text(encoding="utf-8", errors="ignore"), 1200))
+    if "evaluation_scope_modified" in categories:
+        sections.append(
+            "Evaluation scope repair: restore source split/evaluation windows/train_eval_end/valid_days/test_days/"
+            "label/metric/output standardization exactly, then implement only the requested feature/model-input change."
+        )
     return _truncate("\n\n".join(sections), 5200)
 
 
@@ -3713,11 +4241,12 @@ def _normalized_rejections(stage_result: dict[str, Any]) -> list[dict[str, str]]
             }
         )
     for item in stage_result.get("contract_errors", []) or []:
+        category = str(item.get("category") or "") or _failure_category_from_reason(str(item.get("reason") or ""))
         normalized.append(
             {
                 "path": str(item.get("path") or ""),
                 "reason": str(item.get("reason") or "runtime call contract error"),
-                "category": "runtime_contract_error",
+                "category": category if category != "unknown" else "runtime_contract_error",
             }
         )
     audit = stage_result.get("audit") or {}
@@ -3741,7 +4270,13 @@ def _failure_categories(stage_result: dict[str, Any], normalized_rejections: lis
     categories = [str(item.get("category")) for item in normalized_rejections if item.get("category")]
     if stage_result.get("compile_errors"):
         categories.append("compile_error")
-    if stage_result.get("contract_errors"):
+    contract_categories = {
+        str(item.get("category") or "") or _failure_category_from_reason(str(item.get("reason") or ""))
+        for item in stage_result.get("contract_errors", []) or []
+    }
+    if "evaluation_scope_modified" in contract_categories:
+        categories.append("evaluation_scope_modified")
+    elif stage_result.get("contract_errors"):
         categories.append("runtime_contract_error")
     if stage_result.get("audit") and not stage_result.get("audit", {}).get("success", False):
         categories.append("no_executable_evidence")
@@ -3762,6 +4297,8 @@ def _failure_category_from_reason(reason: str) -> str:
         return "compile_error"
     if "runtime call contract" in lowered or "missing required parameter" in lowered or "too many positional" in lowered:
         return "runtime_contract_error"
+    if "evaluation scope" in lowered or "protected evaluation" in lowered or "protected argparse" in lowered:
+        return "evaluation_scope_modified"
     if "context_too_large" in lowered:
         return "context_too_large"
     if "no executable evidence" in lowered or "feature application audit" in lowered or "not reachable from train.py" in lowered:
@@ -3785,6 +4322,10 @@ def _required_corrections_for_failure(
         corrections.append("Fix syntax/import errors before changing strategy; returned files must compile with python compile().")
     if "runtime_contract_error" in categories:
         corrections.append("Fix local function calls so every required argument is passed and no unknown keyword or extra positional argument is used.")
+    if "evaluation_scope_modified" in categories:
+        corrections.append(
+            "Revert changes to split/evaluation windows/train_eval_end/valid_days/test_days/label/metric/output standardization and edit only feature or model-input code."
+        )
     if "invalid_edit_type" in categories:
         corrections.append(
             "Every edit item must include a supported type: "
@@ -4060,6 +4601,18 @@ def _stage_agent2_code_package(
             "rejected_files": rejected,
             "contract_errors": contract_errors,
             "failure_reason": "generated code failed runtime call contract validation",
+            "failed_stage_package_summary": _agent2_package_summary(package),
+        })
+
+    evaluation_scope_errors = _validate_evaluation_scope_preserved(code_dir, staging_dir, sorted(modified_files))
+    if evaluation_scope_errors:
+        return _attach_agent2_failure_context({
+            "success": False,
+            "staging_dir": staging_dir,
+            "modified_files": sorted(modified_files),
+            "rejected_files": rejected,
+            "contract_errors": evaluation_scope_errors,
+            "failure_reason": "generated code modified preserved evaluation scope",
             "failed_stage_package_summary": _agent2_package_summary(package),
         })
 
@@ -4403,6 +4956,179 @@ def _validate_agent2_call_contracts(code_dir: Path) -> list[dict[str, str]]:
     return errors
 
 
+def _validate_evaluation_scope_preserved(original_dir: Path, staging_dir: Path, modified_files: list[str]) -> list[dict[str, str]]:
+    errors: list[dict[str, str]] = []
+    for name in modified_files:
+        original_path = original_dir / name
+        staged_path = staging_dir / name
+        if not original_path.exists() or not staged_path.exists():
+            continue
+        original_source = original_path.read_text(encoding="utf-8", errors="ignore")
+        staged_source = staged_path.read_text(encoding="utf-8", errors="ignore")
+        try:
+            original_tree = ast.parse(original_source)
+            staged_tree = ast.parse(staged_source)
+        except SyntaxError:
+            continue
+        errors.extend(_protected_function_change_errors(name, original_source, staged_source, original_tree, staged_tree))
+        errors.extend(_protected_argparse_change_errors(name, original_tree, staged_tree))
+        errors.extend(_protected_assignment_change_errors(name, original_tree, staged_tree))
+    return errors
+
+
+def _protected_function_change_errors(
+    path_name: str,
+    original_source: str,
+    staged_source: str,
+    original_tree: ast.AST,
+    staged_tree: ast.AST,
+) -> list[dict[str, str]]:
+    original_functions = {
+        node.name: node
+        for node in ast.walk(original_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    staged_functions = {
+        node.name: node
+        for node in ast.walk(staged_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    errors: list[dict[str, str]] = []
+    for name, original in original_functions.items():
+        if not _protected_evaluation_function_name(name):
+            continue
+        staged = staged_functions.get(name)
+        if staged is None:
+            errors.append(_evaluation_scope_error(path_name, name, f"removed protected evaluation function {name}"))
+            continue
+        if _function_source(original_source, original) != _function_source(staged_source, staged):
+            errors.append(_evaluation_scope_error(path_name, name, f"modified protected evaluation function {name}"))
+    return errors
+
+
+def _protected_argparse_change_errors(path_name: str, original_tree: ast.AST, staged_tree: ast.AST) -> list[dict[str, str]]:
+    original_args = _protected_argparse_defs(original_tree)
+    staged_args = _protected_argparse_defs(staged_tree)
+    errors: list[dict[str, str]] = []
+    for flag, original_def in original_args.items():
+        staged_def = staged_args.get(flag)
+        if staged_def is None:
+            errors.append(_evaluation_scope_error(path_name, flag, f"removed protected argparse flag {flag}"))
+            continue
+        if staged_def != original_def:
+            errors.append(_evaluation_scope_error(path_name, flag, f"changed protected argparse flag {flag}"))
+    for flag in sorted(set(staged_args) - set(original_args)):
+        errors.append(_evaluation_scope_error(path_name, flag, f"added protected argparse flag {flag}"))
+    return errors
+
+
+def _protected_assignment_change_errors(path_name: str, original_tree: ast.AST, staged_tree: ast.AST) -> list[dict[str, str]]:
+    original_assignments = _protected_assignment_signatures(original_tree)
+    staged_assignments = _protected_assignment_signatures(staged_tree)
+    errors: list[dict[str, str]] = []
+    for name, original_value in original_assignments.items():
+        staged_value = staged_assignments.get(name)
+        if staged_value is not None and staged_value != original_value:
+            errors.append(_evaluation_scope_error(path_name, name, f"changed protected evaluation variable {name}"))
+    return errors
+
+
+def _protected_evaluation_function_name(name: str) -> bool:
+    lowered = name.lower()
+    protected_tokens = (
+        "split_data",
+        "fixed_split",
+        "train_valid_test",
+        "train_test_split",
+        "calculate_metric",
+        "calculate_metrics",
+        "compute_metric",
+        "evaluate",
+        "standardize",
+        "standardized",
+        "normalize_output",
+        "output_contract",
+    )
+    return any(token in lowered for token in protected_tokens)
+
+
+def _protected_argparse_defs(tree: ast.AST) -> dict[str, str]:
+    protected_flags = {
+        "--train_eval_start",
+        "--train-eval-start",
+        "--train_eval_end",
+        "--train-eval-end",
+        "--valid_days",
+        "--valid-days",
+        "--test_days",
+        "--test-days",
+        "--label",
+        "--label_col",
+        "--label-col",
+        "--target",
+        "--target_col",
+        "--target-col",
+        "--metric",
+    }
+    defs: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or _call_name(node.func).split(".")[-1] != "add_argument":
+            continue
+        flags = [
+            str(arg.value)
+            for arg in node.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and str(arg.value).startswith("--")
+        ]
+        if not any(flag in protected_flags for flag in flags):
+            continue
+        signature = ast.dump(node, include_attributes=False)
+        for flag in flags:
+            if flag in protected_flags:
+                defs[flag] = signature
+    return defs
+
+
+def _protected_assignment_signatures(tree: ast.AST) -> dict[str, str]:
+    names: dict[str, str] = {}
+    protected_names = {
+        "label",
+        "label_col",
+        "target",
+        "target_col",
+        "metric",
+        "metric_name",
+        "train_eval_end",
+        "valid_days",
+        "test_days",
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        value = node.value if isinstance(node, ast.AnnAssign) else node.value
+        for target in targets:
+            for name in _assigned_name_targets(target):
+                if name in protected_names:
+                    names[name] = ast.dump(value, include_attributes=False) if value is not None else ""
+    return names
+
+
+def _function_source(source: str, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    lines = source.splitlines()
+    start_line = min([node.lineno] + [decorator.lineno for decorator in getattr(node, "decorator_list", [])])
+    end_line = int(getattr(node, "end_lineno", node.lineno))
+    return "\n".join(lines[start_line - 1 : end_line]).strip()
+
+
+def _evaluation_scope_error(path_name: str, item: str, reason: str) -> dict[str, str]:
+    return {
+        "path": path_name,
+        "function": item,
+        "reason": reason,
+        "category": "evaluation_scope_modified",
+    }
+
+
 def _function_signature_source(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
     signature = f"{prefix} {node.name}({ast.unparse(node.args)})"
@@ -4663,6 +5389,7 @@ def _write_code_modification_record(
         "train_py_unchanged_reason": modification.get("train_py_unchanged_reason", ""),
         "entrypoint_import_chain_checked": bool(modification.get("entrypoint_import_chain_checked", False)),
         "final_train_command": modification.get("final_train_command", []),
+        "train_command_normalizations": modification.get("train_command_normalizations", []),
         "copied_data_files": resource_context.get("copied_files", {}),
         "agent2_backtest_repair": modification.get("source") == "llm_backtest_repair",
         "note": "这些文件都是 trial/code 中的训练副本；原实验代码未被覆盖。",
@@ -4670,12 +5397,18 @@ def _write_code_modification_record(
     (code_dir / "agent2_code_modification.yaml").write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
-def _update_code_modification_runtime_fields(code_dir: Path, train_command: list[str], feature_audit: dict[str, Any]) -> None:
+def _update_code_modification_runtime_fields(
+    code_dir: Path,
+    train_command: list[str],
+    feature_audit: dict[str, Any],
+    train_command_normalizations: list[dict[str, Any]] | None = None,
+) -> None:
     path = code_dir / "agent2_code_modification.yaml"
     record = _read_agent2_code_modification(code_dir)
     if not record:
         return
     record["final_train_command"] = train_command
+    record["train_command_normalizations"] = train_command_normalizations or []
     record["entrypoint_import_chain_checked"] = bool(feature_audit.get("entrypoint_import_chain_checked", False))
     modified_files = {str(item) for item in record.get("modified_files", []) or []}
     if "train.py" in modified_files and not record.get("train_py_changed_reason"):

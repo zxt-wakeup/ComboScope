@@ -82,6 +82,8 @@ class ComboScopeState(TypedDict, total=False):
     agent1_skill_route_path: str
     agent2_execution_plan_path: str
     output_contract_path: str
+    source_evaluation_context_path: str
+    source_evaluation_context: dict[str, Any]
 
 
 def _paths(state: ComboScopeState) -> dict[str, Path]:
@@ -114,6 +116,7 @@ def _paths(state: ComboScopeState) -> dict[str, Path]:
         "agent1_skill_route": output / "agent1_skill_route.yaml",
         "candidate_experiments": output / "candidate_experiments.yaml",
         "agent2_execution_plan": output / "agent2_execution_plan.yaml",
+        "source_evaluation_context": output / "source_evaluation_context.json",
         "output_contract": output / "output_contract.json",
         "run_status": output / "run_status.json",
         "new_metrics_csv": output / "new_metrics_summary.csv",
@@ -150,6 +153,7 @@ def evaluate_and_diagnose(state: ComboScopeState) -> ComboScopeState:
         artifacts={
             "scan_result": paths["scan"],
             "artifact_summary": paths["artifact"],
+            "source_evaluation_context": paths["source_evaluation_context"],
             "problem_context": paths["problem"],
             "analysis_report": paths["analysis_report"],
         },
@@ -200,6 +204,14 @@ def _evaluate_generic_and_diagnose(state: ComboScopeState) -> ComboScopeState:
         artifact["train_log_path"] = log_path.as_posix()
     else:
         log = runner.parse_log(None)
+    source_evaluation_context = _build_source_evaluation_context(
+        experiment=experiment,
+        artifact_contract=artifact_contract,
+        standardized_prediction=paths["standardized_prediction"],
+        standardized_actual=paths["standardized_actual"],
+        original_command=state.get("original_command", ""),
+    )
+    write_json(paths["source_evaluation_context"], source_evaluation_context)
     write_json(paths["scan"], scan)
     write_json(paths["artifact"], artifact)
     write_json(paths["code"], code)
@@ -254,6 +266,8 @@ def _evaluate_generic_and_diagnose(state: ComboScopeState) -> ComboScopeState:
         "badcases_path": paths["badcases"].as_posix(),
         "problem_context_path": paths["problem"].as_posix(),
         "badcase_diagnosis_path": paths["badcase_diagnosis"].as_posix(),
+        "source_evaluation_context_path": paths["source_evaluation_context"].as_posix(),
+        "source_evaluation_context": source_evaluation_context,
     }
 
 
@@ -484,6 +498,168 @@ def _read_csv_headers(path: Path) -> list[str]:
     return []
 
 
+def _build_source_evaluation_context(
+    *,
+    experiment: Path,
+    artifact_contract: dict[str, Any],
+    standardized_prediction: Path,
+    standardized_actual: Path,
+    original_command: str,
+) -> dict[str, Any]:
+    date_column = str(artifact_contract.get("date_column") or "").strip()
+    split_column = str(artifact_contract.get("split_column") or "").strip()
+    split_value = str(artifact_contract.get("split_value") or "").strip()
+    source_entrypoint = str(artifact_contract.get("source_entrypoint") or "").strip()
+    source_text = ""
+    if source_entrypoint:
+        source_path = _resolve_contract_path(experiment, source_entrypoint, must_exist=False)
+        if source_path.exists():
+            source_text = source_path.read_text(encoding="utf-8", errors="ignore")
+
+    log_text = ""
+    if artifact_contract.get("train_log_path"):
+        log_path = _resolve_contract_path(experiment, str(artifact_contract["train_log_path"]), must_exist=False)
+        if log_path.exists():
+            log_text = log_path.read_text(encoding="utf-8", errors="ignore")
+
+    explicit_args = _extract_preserved_eval_args(" ".join([original_command or "", log_text]))
+    log_window = _extract_test_window_from_text(log_text)
+    artifact_window = _standardized_window(standardized_prediction, date_column)
+    if not artifact_window.get("sample_count"):
+        artifact_window = _standardized_window(standardized_actual, date_column)
+
+    test_start = log_window.get("test_start") or artifact_window.get("test_start")
+    test_end = log_window.get("test_end") or artifact_window.get("test_end")
+    preserved_args = dict(explicit_args)
+    if test_end and "--train_eval_end" not in preserved_args and _source_supports_flag(source_text, "--train_eval_end"):
+        preserved_args["--train_eval_end"] = _compact_date_arg(test_end)
+
+    sample_count = artifact_window.get("sample_count")
+    resolved = bool(sample_count and (not date_column or (test_start and test_end)))
+    evidence_sources: list[str] = []
+    if explicit_args:
+        evidence_sources.append("original_command_or_train_log_args")
+    if log_window:
+        evidence_sources.append("train_log_test_window")
+    if artifact_window:
+        evidence_sources.append("standardized_artifact_window")
+    if artifact_contract:
+        evidence_sources.append("artifact_contract")
+
+    return {
+        "context_status": "resolved" if resolved else "unresolved",
+        "unresolved_reason": "" if resolved else "source evaluation window or sample count could not be determined",
+        "test_start": test_start,
+        "test_end": test_end,
+        "sample_count": sample_count,
+        "date_column": date_column,
+        "split_column": split_column,
+        "split_value": split_value,
+        "preserved_train_args": preserved_args,
+        "source_entrypoint": source_entrypoint,
+        "evidence_priority": "explicit args/log window > standardized artifact window > artifact contract",
+        "evidence_sources": evidence_sources,
+    }
+
+
+def _extract_preserved_eval_args(text: str) -> dict[str, str]:
+    preserved: dict[str, str] = {}
+    protected_flags = [
+        "--train_eval_start",
+        "--train-eval-start",
+        "--train_eval_end",
+        "--train-eval-end",
+        "--valid_days",
+        "--valid-days",
+        "--test_days",
+        "--test-days",
+    ]
+    for flag in protected_flags:
+        pattern = re.compile(rf"(?<!\S){re.escape(flag)}(?:=|\s+)(?P<value>[0-9]{{8}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}|\d+)")
+        match = pattern.search(text or "")
+        if not match:
+            continue
+        canonical = "--" + flag[2:].replace("-", "_")
+        preserved[canonical] = _compact_date_arg(match.group("value"))
+
+    for key in ("train_eval_start", "train_eval_end", "valid_days", "test_days"):
+        pattern = re.compile(rf"\b{key}\s*=\s*(?P<value>[0-9]{{8}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}|\d+)")
+        match = pattern.search(text or "")
+        if match:
+            preserved.setdefault("--" + key, _compact_date_arg(match.group("value")))
+
+    range_match = re.search(
+        r"\btrain_eval_range\s*=\s*(?P<start>[0-9]{4}-[0-9]{2}-[0-9]{2})~(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2})",
+        text or "",
+    )
+    if range_match:
+        preserved.setdefault("--train_eval_start", _compact_date_arg(range_match.group("start")))
+        preserved.setdefault("--train_eval_end", _compact_date_arg(range_match.group("end")))
+    return preserved
+
+
+def _extract_test_window_from_text(text: str) -> dict[str, str]:
+    if not text:
+        return {}
+    patterns = [
+        r"\btest_window\s*=\s*(?P<start>[0-9]{4}-[0-9]{2}-[0-9]{2})~(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2})",
+        r"\btest\s*=\s*\d+\s*\[(?P<start>[0-9]{4}-[0-9]{2}-[0-9]{2})~(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2})\]",
+        r"\btest\s*\[(?P<start>[0-9]{4}-[0-9]{2}-[0-9]{2}),\s*(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2})\]",
+    ]
+    for pattern in patterns:
+        matches = list(re.finditer(pattern, text))
+        if matches:
+            match = matches[-1]
+            return {"test_start": match.group("start"), "test_end": match.group("end")}
+    return {}
+
+
+def _standardized_window(path: Path, date_column: str) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    count = 0
+    dates: list[str] = []
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin1"):
+        try:
+            with path.open(newline="", encoding=encoding) as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    count += 1
+                    if date_column and row.get(date_column):
+                        dates.append(_normalize_date_text(str(row[date_column])))
+            break
+        except UnicodeDecodeError:
+            count = 0
+            dates = []
+            continue
+    result: dict[str, Any] = {"sample_count": count}
+    dates = [item for item in dates if item]
+    if dates:
+        result["test_start"] = min(dates)
+        result["test_end"] = max(dates)
+    return result
+
+
+def _normalize_date_text(value: str) -> str:
+    text = value.strip()
+    match = re.match(r"^([0-9]{4})-?([0-9]{2})-?([0-9]{2})", text)
+    if not match:
+        return text
+    return f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+
+
+def _compact_date_arg(value: str) -> str:
+    text = str(value).strip()
+    if re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", text):
+        return text.replace("-", "")
+    return text
+
+
+def _source_supports_flag(source_text: str, flag: str) -> bool:
+    variants = {flag, flag.replace("_", "-"), flag.replace("-", "_")}
+    return any(variant in source_text for variant in variants)
+
+
 def _contract_fields(contract: dict[str, Any]) -> list[str]:
     fields = [
         contract.get("date_column"),
@@ -645,6 +821,7 @@ def run_experiment_node(state: ComboScopeState) -> ComboScopeState:
         "RunExperiment",
         artifacts={
             "agent2_execution_plan": paths["agent2_execution_plan"],
+            "source_evaluation_context": paths["source_evaluation_context"],
             "run_status": paths["run_status"],
         },
     ):
@@ -706,6 +883,13 @@ def review_result_node(state: ComboScopeState) -> ComboScopeState:
         artifact = json.loads(paths["artifact"].read_text(encoding="utf-8"))
         run_status = json.loads(paths["run_status"].read_text(encoding="utf-8"))
         old_metrics = json.loads(paths["metrics_json"].read_text(encoding="utf-8"))
+        if state.get("real_mode"):
+            run_status = _apply_evaluation_context_consistency_check(
+                run_status,
+                source_context=_read_json(paths["source_evaluation_context"]),
+                old_prediction_path=paths["standardized_prediction"],
+            )
+            write_json(paths["run_status"], run_status)
         if run_status.get("train_success") and run_status.get("eval_success"):
             actual_path = run_status.get("actual_path") or artifact["actual_path"]
             runner.calculate_metrics(run_status["prediction_path"], actual_path, paths["new_metrics_csv"])
@@ -732,6 +916,55 @@ def review_result_node(state: ComboScopeState) -> ComboScopeState:
             "metric_comparison_path": paths["comparison"].as_posix(),
             "review_result_path": paths["review"].as_posix(),
         }
+
+
+def _apply_evaluation_context_consistency_check(
+    run_status: dict[str, Any],
+    *,
+    source_context: dict[str, Any],
+    old_prediction_path: Path,
+) -> dict[str, Any]:
+    if not run_status.get("train_success") or not run_status.get("eval_success"):
+        return run_status
+    new_prediction = Path(str(run_status.get("prediction_path") or ""))
+    if not old_prediction_path.exists() or not new_prediction.exists():
+        return run_status
+    date_column = str(source_context.get("date_column") or "")
+    old_context = _standardized_window(old_prediction_path, date_column)
+    new_context = _standardized_window(new_prediction, date_column)
+    expected_count = source_context.get("sample_count") or old_context.get("sample_count")
+    expected_start = source_context.get("test_start") or old_context.get("test_start")
+    expected_end = source_context.get("test_end") or old_context.get("test_end")
+    errors: list[str] = []
+    if expected_count is not None and new_context.get("sample_count") != expected_count:
+        errors.append(f"sample_count drift: source={expected_count}, trial={new_context.get('sample_count')}")
+    if date_column and expected_start and new_context.get("test_start") != expected_start:
+        errors.append(f"test_start drift: source={expected_start}, trial={new_context.get('test_start')}")
+    if date_column and expected_end and new_context.get("test_end") != expected_end:
+        errors.append(f"test_end drift: source={expected_end}, trial={new_context.get('test_end')}")
+    if not errors:
+        return {
+            **run_status,
+            "evaluation_context_consistent": True,
+            "evaluation_context_check": {
+                "source": {"sample_count": expected_count, "test_start": expected_start, "test_end": expected_end},
+                "trial": new_context,
+            },
+        }
+    return {
+        **run_status,
+        "eval_success": False,
+        "eval_returncode": "evaluation_context_drift",
+        "failure_stage": "evaluation_context_drift",
+        "error": "评测口径漂移，不评价本轮特征效果: " + "; ".join(errors),
+        "evaluation_context_consistent": False,
+        "evaluation_context_check": {
+            "source": {"sample_count": expected_count, "test_start": expected_start, "test_end": expected_end},
+            "baseline_standardized": old_context,
+            "trial": new_context,
+            "errors": errors,
+        },
+    }
 
 
 def write_final_report_node(state: ComboScopeState) -> ComboScopeState:
@@ -1006,6 +1239,15 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
                     "split_column": "optional split column",
                     "split_value": "optional split value",
                 },
+                "source_evaluation_context": {
+                    "test_start": "source baseline test start date",
+                    "test_end": "source baseline test end date",
+                    "sample_count": "source baseline standardized prediction row count",
+                    "date_column": "date column to preserve",
+                    "split_column": "split column to preserve",
+                    "split_value": "split value to preserve",
+                    "preserved_train_args": {"--train_eval_end": "source runtime value, if supported"},
+                },
                 "guardrails": [
                     "copy files only into runs/<trial>/code or runs/<trial>/data",
                     "do not modify original experiment source files",
@@ -1018,10 +1260,14 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
                 "train_command is only the process entrypoint for copied train.py; dependencies such as util.py must be imported/called by train.py, not executed separately.",
                 "train_command may use only these placeholders: "
                 + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
+                "train_command must be an argv token list; list-valued argparse parameters must be separate tokens such as ['--rolling_windows', '7', '14', '30'], not comma strings or quoted shell fragments.",
                 "Do not invent placeholders such as {data_path}; use copied data paths through code edits or concrete trial-relative paths.",
                 "Do not pass {trial_id} to argparse choice flags such as --experiment; choice values must be one of the source code choices.",
                 "Prefer making the copied train.py self-contained with trial defaults instead of piling on CLI arguments.",
                 "If the source already exposes an output CLI flag in argparse_args, prefer that exact flag.",
+                "train_command must inherit all source_evaluation_context.preserved_train_args supported by the source entrypoint.",
+                "Do not change evaluation windows, split_data, train_eval_end, valid_days/test_days, label, metrics, output filtering, standardization, or output_contract semantics.",
+                "If source_evaluation_context.context_status is unresolved, mark the plan unresolved and do not invent evaluation parameters.",
                 "For every required_data_files item with cli_arg, the runner will copy it to trial/data and pass that copied path to the CLI flag.",
                 "Do not use cwd-sensitive paths like data/<file> in train_command; use {trial_dir}/data/<file> or rely on the runner's declared resource override.",
                 "output_contract paths must be relative to real_output_dir or trial dir and must not contain placeholders.",
@@ -1084,6 +1330,7 @@ def _agent2_execution_evidence(state: ComboScopeState, experiment: Path) -> dict
         "existing_data_files": existing_data_files,
         "data_headers": data_headers,
         "artifact_contract": artifact_contract,
+        "source_evaluation_context": _read_json(paths["source_evaluation_context"]),
         "code_functions": code.get("function_defs", []),
         "original_command": state.get("original_command", ""),
         "agent1_forecast_report_path": paths["forecast_report"].as_posix() if paths["forecast_report"].exists() else "",
@@ -1111,9 +1358,12 @@ def _validate_or_repair_agent2_execution_plan(
                 "hard_rules": [
                     "Do not invent paths. source_entrypoint, python_dependencies, and required_data_files must exist.",
                     "Use only these train_command placeholders: " + ", ".join(sorted(AGENT2_COMMAND_PLACEHOLDERS)),
+                    "train_command must be an argv token list; list-valued argparse parameters must be separate tokens such as ['--rolling_windows', '7', '14', '30'], not comma strings or quoted shell fragments.",
                     "Remove unsupported placeholders such as {data_path}.",
                     "Do not pass {trial_id} to argparse choice flags such as --experiment; use an allowed source choice or make train.py defaults self-contained.",
                     "Do not add a data CLI argument unless the entrypoint supports it or your code edits will explicitly add it.",
+                    "Preserve source_evaluation_context and inherit supported preserved_train_args in train_command.",
+                    "Do not modify evaluation windows, split, label, metric, output filtering, standardization, or output contract.",
                     "If copied actual data is needed in output_contract, use data/<copied filename>.",
                     "output_contract paths must not contain placeholders.",
                     "Return YAML only, without markdown.",
@@ -1180,6 +1430,9 @@ def _validated_agent2_execution_plan(
     train_command = execution_plan.get("train_command")
     if not isinstance(train_command, list) or not train_command:
         raise ValueError("Agent2 execution plan train_command must be a non-empty list")
+    source_context = _source_evaluation_context_for_plan(execution_plan, state)
+    train_command = _merge_preserved_train_args_for_plan(train_command, source_path.read_text(encoding="utf-8", errors="ignore"), source_context)
+    execution_plan["train_command"] = train_command
     _validate_agent2_train_command(train_command)
     validate_train_command_argparse_choices(train_command, source_path.read_text(encoding="utf-8", errors="ignore"))
     output_contract = execution_plan.get("output_contract")
@@ -1199,7 +1452,65 @@ def _validated_agent2_execution_plan(
     execution_plan.setdefault("required_data_files", required_data_files)
     execution_plan.setdefault("feature_changes", plan.get("changes", []))
     execution_plan.setdefault("agent1_forecast_report_path", _paths(state)["forecast_report"].as_posix())
+    execution_plan["source_evaluation_context"] = source_context
     return execution_plan
+
+
+def _source_evaluation_context_for_plan(execution_plan: dict[str, Any], state: ComboScopeState) -> dict[str, Any]:
+    context = execution_plan.get("source_evaluation_context")
+    if not isinstance(context, dict) or not context:
+        context = state.get("source_evaluation_context") or _read_json(_paths(state)["source_evaluation_context"])
+    context = context if isinstance(context, dict) else {}
+    if not context:
+        return {"context_status": "unresolved", "unresolved_reason": "source_evaluation_context was not available"}
+    return context
+
+
+def _merge_preserved_train_args_for_plan(
+    train_command: list[Any],
+    source_text: str,
+    source_context: dict[str, Any],
+) -> list[str]:
+    preserved = source_context.get("preserved_train_args") if isinstance(source_context, dict) else {}
+    if not isinstance(preserved, dict) or not preserved:
+        return [str(item) for item in train_command]
+    command = [str(item) for item in train_command]
+    for raw_flag, raw_value in preserved.items():
+        flag = str(raw_flag)
+        value = str(raw_value)
+        supported = _source_supported_arg_spelling(source_text, flag)
+        if supported is None:
+            continue
+        command = _replace_or_append_flag_value(command, supported, value, source_text)
+    return command
+
+
+def _replace_or_append_flag_value(command: list[str], flag: str, value: str, source_text: str) -> list[str]:
+    variants = {flag, flag.replace("_", "-"), flag.replace("-", "_")}
+    merged: list[str] = []
+    index = 0
+    replaced = False
+    while index < len(command):
+        item = command[index]
+        supported_item = _source_supported_arg_spelling(source_text, item) if item.startswith("--") else None
+        if item in variants or supported_item == flag:
+            merged.extend([item, value])
+            replaced = True
+            index += 2 if index + 1 < len(command) and not str(command[index + 1]).startswith("--") else 1
+            continue
+        merged.append(item)
+        index += 1
+    if not replaced:
+        merged.extend([flag, value])
+    return merged
+
+
+def _source_supported_arg_spelling(source_text: str, flag: str) -> str | None:
+    for variant in [flag, flag.replace("_", "-"), flag.replace("-", "_")]:
+        quoted = {f'"{variant}"', f"'{variant}'"}
+        if any(item in source_text for item in quoted):
+            return variant
+    return None
 
 
 def _validate_agent2_train_command(train_command: list[Any]) -> None:

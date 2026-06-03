@@ -36,6 +36,7 @@ ARCHIVE_GROUPS: dict[str, list[str]] = {
     ],
     "agent2": [
         "agent2_execution_plan.yaml",
+        "source_evaluation_context.json",
         "output_contract.json",
         "code",
         "code/train.py",
@@ -100,6 +101,7 @@ COMPACT_GROUPS: dict[str, list[str]] = {
     ],
     "agent2": [
         "agent2_execution_plan.yaml",
+        "source_evaluation_context.json",
         "output_contract.json",
         "run_status.json",
         "experiment_review.md",

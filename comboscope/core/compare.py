@@ -35,7 +35,9 @@ def compare_metrics(
         and eval_success
         and sample_count_consistent is not False
     )
-    if run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
+    if run_status.get("evaluation_context_consistent") is False or run_status.get("failure_stage") == "evaluation_context_drift":
+        reason = "evaluation context drift"
+    elif run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
         reason = "agent2 code generation failed"
     elif run_status.get("feature_application_success") is False:
         reason = "feature change was not applied"

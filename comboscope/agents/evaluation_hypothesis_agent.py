@@ -88,6 +88,11 @@ def generate_real_feature_hypothesis(problem_context: dict[str, Any], skill_text
             "model_family": problem_context.get("model_family", "unknown"),
             "objective": problem_context.get("objective", "unknown"),
             "allowed_experiment_type": "feature add/remove only",
+            "priority_contract": [
+                "Order proposed_features by execution priority; proposed_features[0] is the single highest-priority recommendation Agent2 will execute.",
+                "If the highest-priority recommendation needs multiple coordinated code changes, keep them together in proposed_features[0] via construction, field_sources, code_locations, cli_args, and validation_metrics.",
+                "Do not split mandatory parts of the top recommendation into lower-priority proposed_features, because Agent2 will ignore lower-priority suggestions in a one-trial run.",
+            ],
             "problem_context": problem_context,
             "rules": skill_text,
         },
@@ -112,7 +117,7 @@ def generate_real_experiment_plan(
     problem_context = problem_context or {}
     candidates = _candidate_experiments(feature_hypothesis)
     candidates = _normalize_candidate_experiments_for_existing_capabilities(candidates, problem_context)
-    selected = candidates[_trial_index(trial_id) % len(candidates)]
+    selected = _highest_priority_candidate(candidates)
     plan = {
         "trial_id": trial_id,
         "scenario": problem_context.get("scenario", "generic_forecast"),
@@ -387,6 +392,19 @@ def _candidate_experiments(feature_hypothesis: dict[str, Any]) -> list[dict[str,
     return candidates[:3]
 
 
+def _highest_priority_candidate(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    return min(candidates, key=lambda item: _candidate_priority(item))
+
+
+def _candidate_priority(candidate: dict[str, Any]) -> tuple[int, str]:
+    raw_priority = candidate.get("priority", 9999)
+    try:
+        priority = int(raw_priority)
+    except Exception:
+        priority = 9999
+    return priority, str(candidate.get("experiment_id") or candidate.get("title") or "")
+
+
 def _normalize_candidate_experiments_for_existing_capabilities(
     candidates: list[dict[str, Any]],
     problem_context: dict[str, Any],
@@ -457,10 +475,3 @@ def _source_entrypoint(problem_context: dict[str, Any]) -> str:
         return str(candidates[0])
     return "train.py"
 
-
-def _trial_index(trial_id: str) -> int:
-    suffix = trial_id.rsplit("_", 1)[-1]
-    try:
-        return max(0, int(suffix) - 1)
-    except ValueError:
-        return 0

@@ -1404,6 +1404,45 @@ def test_agent2_codegen_prompt_prefers_trial_changes_over_candidates(tmp_path: P
     assert prompt_payload["primary_feature_change"]["feature_name"] == "lower_priority_feature"
 
 
+def test_agent2_codegen_prompt_includes_complete_selected_action_set(tmp_path: Path) -> None:
+    experiment = _generic_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = _plan(trial_dir)
+    plan["changes"] = [
+        {
+            "action": "add_feature",
+            "feature_name": "recent_trend_ratio",
+            "feature_type": "trend_ratio",
+            "cli_args": [],
+            "code_locations": ["src/train_forecast.py", "src/features.py"],
+        },
+        {
+            "action": "add_feature",
+            "feature_name": "recent_trend_bucket",
+            "feature_type": "bucket",
+            "cli_args": [],
+            "code_locations": ["src/train_forecast.py", "src/features.py"],
+        },
+    ]
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+
+    generate_trial_train_wrapper(
+        plan,
+        experiment,
+        trial_dir,
+        llm_client=client,
+        execution_plan=_execution_plan(),
+    )
+
+    codegen_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "GenerateCodeEdits")
+    prompt_payload = yaml.safe_load(codegen_prompt)
+    assert [item["feature_name"] for item in prompt_payload["selected_feature_actions"]] == [
+        "recent_trend_ratio",
+        "recent_trend_bucket",
+    ]
+    assert "完整实现 selected_feature_actions 中的所有动作" in prompt_payload["task"]
+
+
 def test_real_runner_fails_fast_when_agent2_full_source_context_is_too_large(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(real_runner, "AGENT2_CONTEXT_CHAR_LIMIT", 10)
     monkeypatch.setattr(real_runner, "AGENT2_COMPACT_CONTEXT_CHAR_LIMIT", 10)
@@ -1980,6 +2019,156 @@ def test_real_runner_turns_duplicate_rolling_default_into_cli_variation(tmp_path
     assert plan["plan_validation"][0]["category"] == "duplicate_existing_cli_default"
 
 
+def test_real_runner_normalizes_comma_separated_numeric_nargs_before_training(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    execution_plan = _rolling_sum_dependency_execution_plan()
+    execution_plan["train_command"] = [
+        "{python}",
+        "{train_py}",
+        "--output_dir",
+        "{real_output_dir}",
+        "--rolling_windows",
+        "7,14,30",
+    ]
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _rolling_sum_dependency_plan(trial_dir),
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is True
+    rolling_index = status["train_command"].index("--rolling_windows")
+    assert status["train_command"][rolling_index : rolling_index + 4] == ["--rolling_windows", "7", "14", "30"]
+    assert any(item["kind"] == "split_csv_numeric_list" for item in status["train_command_normalizations"])
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["train_command_normalizations"] == status["train_command_normalizations"]
+
+
+def test_real_runner_rejects_invalid_numeric_nargs_before_training(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    execution_plan = _rolling_sum_dependency_execution_plan()
+    execution_plan["train_command"] = [
+        "{python}",
+        "{train_py}",
+        "--output_dir",
+        "{real_output_dir}",
+        "--rolling_windows",
+        "7,foo",
+    ]
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _rolling_sum_dependency_plan(trial_dir),
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "invalid_train_command"
+    assert status["failure_stage"] == "train_command_validation"
+    assert "invalid int value 'foo' to --rolling_windows" in status["error"]
+    train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
+    assert "train skipped because generated train_command is invalid" in train_log
+    assert "backtest_attempt" not in train_log
+
+
+def test_real_runner_rejects_unsupported_flag_after_trial_code_generation(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    execution_plan = _rolling_sum_dependency_execution_plan()
+    execution_plan["train_command"] = [
+        "{python}",
+        "{train_py}",
+        "--output_dir",
+        "{real_output_dir}",
+        "--add_store_dish_rolling",
+        "--rolling_windows",
+        "7",
+        "14",
+        "30",
+    ]
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _rolling_sum_dependency_plan(trial_dir),
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "invalid_train_command"
+    assert status["failure_stage"] == "train_command_validation"
+    assert "unsupported argument --add_store_dish_rolling" in status["error"]
+    train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
+    assert "unsupported argument --add_store_dish_rolling" in train_log
+    assert "backtest_attempt" not in train_log
+
+
+def test_real_runner_normalizes_shell_fragment_plan_cli_args_before_merge(tmp_path: Path) -> None:
+    experiment = _rolling_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = _rolling_plan(trial_dir)
+    plan["plan_validation"] = [{"category": "duplicate_existing_cli_default"}]
+    plan["changes"][0]["feature_name"] = "extend_rolling_windows_custom"
+    plan["changes"][0]["cli_args"] = ['--rolling_windows "1,3,7"']
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        plan,
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=_rolling_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["agent2_modified_files"] == []
+    assert status["train_command"][-4:] == ["--rolling_windows", "1", "3", "7"]
+    output = (trial_dir / "outputs" / "real_outputs" / "generic_output.csv").read_text(encoding="utf-8")
+    assert "95" in output
+
+
+def test_feature_audit_normalizes_cli_values_without_polluting_dest_names(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--rolling_windows", type=int, nargs="*", default=[3, 7])
+args = parser.parse_args()
+print(args.rolling_windows)
+""",
+        encoding="utf-8",
+    )
+    plan = {
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "rolling_cli_variation",
+                "feature_type": "rolling_stat",
+                "cli_args": ['--rolling_windows "1,3,7"'],
+            }
+        ]
+    }
+
+    audit = _audit_feature_application(plan, code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert feature["cli_args"] == ["--rolling_windows", "1", "3", "7"]
+    assert feature["cli_dest_names"] == ["rolling_windows"]
+    assert feature["parsed_flags"] == ["--rolling_windows"]
+    assert "rolling_windows \"1,3,7\"" not in feature["cli_dest_names"]
+
+
 def test_real_runner_deterministically_adds_reachable_rolling_sum_feature(tmp_path: Path) -> None:
     experiment = _rolling_sum_dependency_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -2339,6 +2528,141 @@ def test_trial_wrapper_reapplies_explicit_cli_values_after_preset(tmp_path: Path
     )
 
     assert "20260511" in (output_dir / "args.csv").read_text(encoding="utf-8")
+
+
+def test_real_runner_auto_inherits_source_train_eval_end_arg(tmp_path: Path) -> None:
+    experiment = _preset_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    execution_plan = {
+        **_execution_plan(),
+        "source_entrypoint": "src/train_forecast.py",
+        "python_dependencies": [],
+        "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
+        "source_evaluation_context": {
+            "context_status": "resolved",
+            "test_start": "2026-05-05",
+            "test_end": "2026-05-11",
+            "sample_count": 56074,
+            "preserved_train_args": {"--train_eval_end": "20260511"},
+        },
+    }
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _plan(trial_dir),
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert "--train_eval_end" in status["train_command"]
+    assert status["train_command"][status["train_command"].index("--train_eval_end") + 1] == "20260511"
+    assert status["source_evaluation_context"]["test_end"] == "2026-05-11"
+
+
+def test_real_runner_skips_training_when_source_evaluation_context_unresolved(tmp_path: Path) -> None:
+    experiment = _generic_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    execution_plan = {
+        **_execution_plan(),
+        "source_evaluation_context": {
+            "context_status": "unresolved",
+            "unresolved_reason": "missing source test window",
+        },
+    }
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _plan(trial_dir),
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "evaluation_context_unresolved"
+    assert status["failure_stage"] == "evaluation_context_unresolved"
+    assert not (trial_dir / "code" / "train.py").exists()
+
+
+def test_real_runner_rejects_agent2_split_data_change(tmp_path: Path) -> None:
+    experiment = _feature_builder_experiment(tmp_path)
+    source = experiment / "src" / "train_forecast.py"
+    source.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "def build_features(row: dict) -> dict:\n",
+            "def split_data(rows):\n    return rows\n\n\ndef build_features(row: dict) -> dict:\n",
+        ),
+        encoding="utf-8",
+    )
+    trial_dir = tmp_path / "trial_001"
+    replacement = """
+def split_data(rows):
+    return list(reversed(rows))
+"""
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: split_data\n",
+            _edit_package(
+                [
+                    {
+                        "path": "train.py",
+                        "type": "replace_function",
+                        "function": "split_data",
+                        "content": replacement,
+                    }
+                ]
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _new_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_feature_builder_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert "evaluation_scope_modified" in record["failure_categories"]
+    assert any("split_data" in item["reason"] for item in record["normalized_rejections"])
+
+
+def test_real_runner_rejects_train_eval_end_default_change(tmp_path: Path) -> None:
+    experiment = _preset_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    replacement = (experiment / "src" / "train_forecast.py").read_text(encoding="utf-8").replace(
+        'default="default"',
+        'default="20260430"',
+    )
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: parse_args\n",
+            _file_package({"train.py": replacement}),
+        ]
+    )
+    execution_plan = {
+        **_execution_plan(),
+        "source_entrypoint": "src/train_forecast.py",
+        "python_dependencies": [],
+        "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}", "--train_eval_end", "20260511"],
+    }
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _plan(trial_dir),
+        llm_client=client,
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is False
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert "evaluation_scope_modified" in record["failure_categories"]
+    assert any("--train_eval_end" in item["reason"] for item in record["normalized_rejections"])
 
 
 def test_real_runner_audit_accepts_traceable_feature_column_variable(tmp_path: Path) -> None:
