@@ -330,7 +330,7 @@ def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp:
     assert "BuildExecutionPlan" in calls_text
     assert "WriteForecastReport" in calls_text
     assert "WriteFinalReport" in calls_text
-    assert "LocateCodeChangePlan" in calls_text or "GenerateCodeEdits" in calls_text
+    assert "LocateCodeChangePlan" in calls_text or "GenerateCodeEdits" in calls_text or "RepairCodeEdits" in calls_text
     steps = [call["step"] for call in client.calls]
     assert steps.index("WriteForecastReport") < steps.index("BuildExecutionPlan")
     build_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "BuildExecutionPlan")

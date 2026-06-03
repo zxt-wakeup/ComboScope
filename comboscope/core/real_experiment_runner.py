@@ -19,8 +19,24 @@ from comboscope.runtime.artifact_contract import standardize_from_contract, writ
 
 AGENT2_CODEGEN_TIMEOUT = (30, 900)
 AGENT2_CODEGEN_MAX_ATTEMPTS = 2
-AGENT2_CONTEXT_CHAR_LIMIT = 70_000
-AGENT2_COMPACT_CONTEXT_CHAR_LIMIT = 35_000
+AGENT2_REPAIR_MAX_ATTEMPTS = 2
+AGENT2_BACKTEST_REPAIR_MAX_ATTEMPTS = 2
+AGENT2_CONTEXT_CHAR_LIMIT = 200_000
+AGENT2_COMPACT_CONTEXT_CHAR_LIMIT = 200_000
+AGENT2_ACCEPTED_EDIT_TYPES = {
+    "append_module_code",
+    "replace_function",
+    "insert_after_line",
+    "insert_before_return",
+    "replace_lines",
+    "add_feature_column_in_function",
+}
+AGENT2_NARROW_EDIT_TYPES = [
+    "add_feature_column_in_function",
+    "insert_before_return",
+    "insert_after_line",
+    "replace_lines",
+]
 
 
 def generate_trial_train_wrapper(
@@ -100,7 +116,11 @@ def run_real_experiment(
             "failure_stage": "train_command_validation",
             "error": command_validation_error,
             "feature_application_success": feature_audit.get("success", False),
+            "feature_application_audit_success": feature_audit.get("success", False),
             "feature_application_audit_path": feature_audit.get("audit_path"),
+            "agent2_backtest_success": False,
+            "agent2_backtest_attempts": [],
+            "agent2_backtest_repair_used": False,
             **modification_status,
         }
         (dirs["logs"] / "train.log").write_text(
@@ -118,17 +138,13 @@ def run_real_experiment(
         shutil.copy2(dirs["logs"] / "eval.log", trial / "eval.log")
         (trial / "run_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
         return status
-    if modification_status.get("agent2_code_generation_success") is not True:
+    codegen_failed = modification_status.get("agent2_code_generation_success") is not True
+    if codegen_failed:
         feature_audit["success"] = False
-    if not feature_audit.get("success", False):
-        codegen_failed = modification_status.get("agent2_code_generation_success") is not True
-        train_returncode = "agent2_code_generation_failed" if codegen_failed else "feature_application_failed"
-        failure_stage = "agent2_code_generation" if codegen_failed else "feature_application_audit"
-        error = "agent2 code generation failed" if codegen_failed else "feature change was not applied"
         status = {
             "train_success": False,
             "eval_success": False,
-            "train_returncode": train_returncode,
+            "train_returncode": "agent2_code_generation_failed",
             "eval_returncode": None,
             "generated_train_path": wrapper.as_posix(),
             "real_output_dir": real_outputs.as_posix(),
@@ -139,33 +155,24 @@ def run_real_experiment(
             "output_contract_path": output_contract_path.as_posix(),
             "input_files": manifest.get("copied_files", {}),
             "missing_input_files": manifest.get("missing_input_files", []),
-            "failure_stage": failure_stage,
-            "error": error,
+            "failure_stage": "agent2_code_generation",
+            "error": "agent2 code generation failed",
             "feature_application_success": False,
+            "feature_application_audit_success": False,
             "feature_application_audit_path": feature_audit.get("audit_path"),
+            "agent2_backtest_success": False,
+            "agent2_backtest_attempts": [],
+            "agent2_backtest_repair_used": False,
             **modification_status,
         }
-        message = (
-            _agent2_code_generation_failure_message(modification_status, feature_audit)
-            if codegen_failed
-            else _feature_application_failure_message(feature_audit)
-        )
-        skip_line = (
-            "train skipped because Agent2 did not produce verified executable feature code"
-            if codegen_failed
-            else "train skipped because requested feature changes were not applied to executable code"
-        )
+        message = _agent2_code_generation_failure_message(modification_status, feature_audit)
+        skip_line = "train skipped because Agent2 did not produce verified executable feature code"
         (dirs["logs"] / "train.log").write_text(
             _train_log_header(train_command, manifest, real_outputs) + message + f"\n{skip_line}\n",
             encoding="utf-8",
         )
         (dirs["logs"] / "eval.log").write_text(
-            (
-                "train skipped because Agent2 code generation failed\n"
-                if codegen_failed
-                else "train skipped because requested feature changes were not applied to executable code\n"
-            )
-            + message,
+            "train skipped because Agent2 code generation failed\n" + message,
             encoding="utf-8",
         )
         shutil.copy2(dirs["logs"] / "train.log", trial / "train.log")
@@ -189,8 +196,12 @@ def run_real_experiment(
             "missing_input_files": missing_input_files,
             "failure_stage": "prepare_inputs",
             "error": "missing input files for trial training",
-            "feature_application_success": True,
+            "feature_application_success": feature_audit.get("success", False),
+            "feature_application_audit_success": feature_audit.get("success", False),
             "feature_application_audit_path": feature_audit.get("audit_path"),
+            "agent2_backtest_success": False,
+            "agent2_backtest_attempts": [],
+            "agent2_backtest_repair_used": False,
             **modification_status,
         }
         (dirs["logs"] / "train.log").write_text(
@@ -203,9 +214,87 @@ def run_real_experiment(
         (dirs["logs"] / "eval.log").write_text("train skipped because required input files are missing\n", encoding="utf-8")
         (trial / "run_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
         return status
+    backtest_attempts: list[dict[str, Any]] = []
+    backtest_repair_used = False
+    for attempt_index in range(1, AGENT2_BACKTEST_REPAIR_MAX_ATTEMPTS + 2):
+        if attempt_index > 1:
+            _clean_backtest_outputs(dirs)
+            train_command = _trial_command(plan, experiment_dir, trial, wrapper, execution_plan)
+            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit)
+            modification_status = _code_modification_status_fields(dirs["code"])
+        status = _run_agent2_backtest_once(
+            trial=trial,
+            dirs=dirs,
+            wrapper=wrapper,
+            real_outputs=real_outputs,
+            manifest=manifest,
+            output_contract=output_contract,
+            output_contract_path=output_contract_path,
+            train_command=train_command,
+            feature_audit=feature_audit,
+            modification_status=modification_status,
+            attempt_index=attempt_index,
+            repair_used=backtest_repair_used,
+            previous_attempts=backtest_attempts,
+        )
+        backtest_attempts = list(status["agent2_backtest_attempts"])
+        _persist_backtest_status(trial, dirs, status)
+        if status.get("agent2_backtest_success"):
+            return status
+        if attempt_index > AGENT2_BACKTEST_REPAIR_MAX_ATTEMPTS:
+            return status
+        repair = _repair_trial_code_after_backtest_failure(
+            code_dir=dirs["code"],
+            wrapper=wrapper,
+            plan=plan,
+            execution_plan=execution_plan,
+            resource_context=manifest,
+            llm_client=llm_client,
+            failed_status=status,
+            repair_attempt_index=attempt_index,
+        )
+        if repair.get("code_generation_success") is not True:
+            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+            _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit)
+            modification_status = _code_modification_status_fields(dirs["code"])
+            status.update(
+                {
+                    "agent2_backtest_success": False,
+                    "agent2_backtest_repair_used": backtest_repair_used,
+                    "agent2_backtest_repair_error": repair.get("code_generation_failure_reason") or "Agent2 backtest repair failed",
+                    "feature_application_success": feature_audit.get("success", False),
+                    "feature_application_audit_success": feature_audit.get("success", False),
+                    "feature_application_audit_path": feature_audit.get("audit_path"),
+                    **modification_status,
+                }
+            )
+            _persist_backtest_status(trial, dirs, status)
+            return status
+        _write_code_modification_record(dirs["code"], llm_client, manifest, repair)
+        backtest_repair_used = True
+
+
+def _run_agent2_backtest_once(
+    *,
+    trial: Path,
+    dirs: dict[str, Path],
+    wrapper: Path,
+    real_outputs: Path,
+    manifest: dict[str, Any],
+    output_contract: dict[str, Any],
+    output_contract_path: Path,
+    train_command: list[str],
+    feature_audit: dict[str, Any],
+    modification_status: dict[str, Any],
+    attempt_index: int,
+    repair_used: bool,
+    previous_attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
     train_log_path = dirs["logs"] / "train.log"
     with train_log_path.open("w", encoding="utf-8") as log_handle:
         log_handle.write(_train_log_header(train_command, manifest, real_outputs))
+        log_handle.write(f"backtest_attempt: {attempt_index}\n")
         log_handle.flush()
         train = subprocess.run(
             train_command,
@@ -223,14 +312,18 @@ def run_real_experiment(
         "generated_train_path": wrapper.as_posix(),
         "real_output_dir": real_outputs.as_posix(),
         "data_manifest_path": (dirs["data"] / "input_manifest.json").as_posix(),
-        "train_log_path": (dirs["logs"] / "train.log").as_posix(),
+        "train_log_path": train_log_path.as_posix(),
+        "eval_log_path": (dirs["logs"] / "eval.log").as_posix(),
         "train_command": train_command,
         "output_contract_path": output_contract_path.as_posix(),
         "input_files": manifest.get("copied_files", {}),
         "missing_input_files": [],
         "failure_stage": None if train.returncode == 0 else "train_process",
-        "feature_application_success": True,
+        "feature_application_success": feature_audit.get("success", False),
+        "feature_application_audit_success": feature_audit.get("success", False),
         "feature_application_audit_path": feature_audit.get("audit_path"),
+        "agent2_backtest_success": False,
+        "agent2_backtest_repair_used": repair_used,
         **modification_status,
     }
     eval_log_lines: list[str] = []
@@ -271,14 +364,242 @@ def run_real_experiment(
     else:
         eval_log_lines.append("train wrapper failed; skip standardization")
     (dirs["logs"] / "eval.log").write_text("\n".join(eval_log_lines) + "\n", encoding="utf-8")
-    shutil.copy2(dirs["logs"] / "train.log", trial / "train.log")
-    shutil.copy2(dirs["logs"] / "eval.log", trial / "eval.log")
+    status["agent2_backtest_success"] = bool(status.get("train_success") and status.get("eval_success"))
+    status["agent2_backtest_attempts"] = [
+        *previous_attempts,
+        _backtest_attempt_summary(status, attempt_index),
+    ]
+    return status
+
+
+def _backtest_attempt_summary(status: dict[str, Any], attempt_index: int) -> dict[str, Any]:
+    return {
+        "attempt_index": attempt_index,
+        "train_success": bool(status.get("train_success")),
+        "eval_success": bool(status.get("eval_success")),
+        "train_returncode": status.get("train_returncode"),
+        "eval_returncode": status.get("eval_returncode"),
+        "failure_stage": status.get("failure_stage"),
+        "error": status.get("error"),
+        "train_log_path": status.get("train_log_path"),
+        "eval_log_path": status.get("eval_log_path"),
+    }
+
+
+def _persist_backtest_status(trial: Path, dirs: dict[str, Path], status: dict[str, Any]) -> None:
+    if (dirs["logs"] / "train.log").exists():
+        shutil.copy2(dirs["logs"] / "train.log", trial / "train.log")
+    if (dirs["logs"] / "eval.log").exists():
+        shutil.copy2(dirs["logs"] / "eval.log", trial / "eval.log")
     if status.get("prediction_path"):
         shutil.copy2(status["prediction_path"], trial / "standardized_prediction.csv")
     if status.get("actual_path"):
         shutil.copy2(status["actual_path"], trial / "standardized_actual.csv")
     (trial / "run_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-    return status
+
+
+def _clean_backtest_outputs(dirs: dict[str, Path]) -> None:
+    for path in (dirs["real_outputs"], dirs["standardized"]):
+        if path.exists():
+            shutil.rmtree(path)
+        path.mkdir(parents=True, exist_ok=True)
+    for path in (dirs["logs"] / "train.log", dirs["logs"] / "eval.log"):
+        if path.exists():
+            path.unlink()
+
+
+def _repair_trial_code_after_backtest_failure(
+    *,
+    code_dir: Path,
+    wrapper: Path,
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any],
+    resource_context: dict[str, Any],
+    llm_client: Any | None,
+    failed_status: dict[str, Any],
+    repair_attempt_index: int,
+) -> dict[str, Any]:
+    editable_files = _editable_code_files(code_dir, wrapper)
+    raw_output_dir = code_dir.parent / "audit" / "agent2_llm_raw"
+    base_record = {
+        "source": "llm_backtest_repair",
+        "modified_files": [],
+        "rejected_files": [],
+        "fallback_used": False,
+        "editable_files": sorted(editable_files),
+        "notes": [],
+        "attempts": [],
+        "accepted_schema": None,
+        "code_generation_success": False,
+        "code_generation_failure_reason": "",
+        "failure_categories": [],
+        "normalized_rejections": [],
+        "repair_guidance_history": [],
+        "train_py_changed_reason": "",
+        "train_py_unchanged_reason": "",
+        "entrypoint_import_chain_checked": False,
+    }
+    if llm_client is None:
+        return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is required for backtest repair"}
+    if callable(getattr(llm_client, "available", None)) and not llm_client.available():
+        return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is unavailable for backtest repair"}
+    locator = _build_agent2_source_locator(code_dir, plan, execution_plan, wrapper)
+    (code_dir / "agent2_source_locator.yaml").write_text(
+        yaml.safe_dump(locator, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    context_pack = _build_agent2_context_pack(code_dir, locator, plan, compact=False)
+    if context_pack.get("context_too_large"):
+        reason = str(context_pack.get("failure_reason") or "context_too_large")
+        return {
+            **base_record,
+            "notes": [reason],
+            "code_generation_failure_reason": reason,
+            "failure_categories": ["context_too_large"],
+            "normalized_rejections": [{"path": "", "reason": reason, "category": "context_too_large"}],
+        }
+    prompt = _agent2_backtest_repair_prompt(
+        plan=plan,
+        execution_plan=execution_plan,
+        locator=locator,
+        context_pack=context_pack,
+        failed_status=failed_status,
+        raw_output_dir=raw_output_dir,
+    )
+    result_info = _call_agent2_llm(
+        llm_client,
+        "你是 ComboScope Agent2。上一次代码已通过静态校验但回测失败。请只返回修复后的完整 YAML files 包。",
+        prompt,
+        step="RepairBacktestFailure",
+        attempt_index=repair_attempt_index,
+        stream=True,
+        raw_output_dir=raw_output_dir,
+    )
+    package = _parse_agent2_code_package(result_info.get("content", ""))
+    if not package:
+        reason = result_info.get("error") or "LLM did not return a valid YAML edits/files package."
+        failure = _attach_agent2_failure_context(
+            {
+                "success": False,
+                "failure_reason": reason,
+                "rejected_files": [{"path": "", "reason": reason}],
+            }
+        )
+        return {
+            **base_record,
+            "attempts": [result_info],
+            "notes": [reason],
+            "code_generation_failure_reason": reason,
+            "failure_categories": failure.get("failure_categories", []),
+            "normalized_rejections": failure.get("normalized_rejections", []),
+        }
+    stage_result = _stage_agent2_code_package(
+        code_dir=code_dir,
+        wrapper=wrapper,
+        plan=plan,
+        resource_context=resource_context,
+        editable_files=editable_files,
+        package=package,
+    )
+    if not stage_result.get("success"):
+        _cleanup_staging_dir(stage_result.get("staging_dir", code_dir / "_agent2_staging"))
+        return {
+            **base_record,
+            "attempts": [result_info],
+            "rejected_files": stage_result.get("rejected_files", []),
+            "notes": _package_notes(package) or [stage_result.get("failure_reason", "backtest repair code package failed static validation")],
+            "code_generation_failure_reason": stage_result.get("failure_reason", "backtest repair code package failed static validation"),
+            "failure_categories": stage_result.get("failure_categories", []),
+            "normalized_rejections": stage_result.get("normalized_rejections", []),
+            "required_corrections": stage_result.get("required_corrections", []),
+        }
+    _copy_staged_modified_files(stage_result["staging_dir"], code_dir, stage_result["modified_files"])
+    _cleanup_staging_dir(stage_result["staging_dir"])
+    return {
+        **base_record,
+        "modified_files": sorted(stage_result["modified_files"]),
+        "rejected_files": stage_result.get("rejected_files", []),
+        "notes": _package_notes(package),
+        "attempts": [result_info],
+        "accepted_schema": "edits" if package.get("edits") else "files",
+        "code_generation_success": True,
+        "code_generation_failure_reason": "",
+        **_agent2_train_py_reason_fields(package, stage_result["modified_files"]),
+    }
+
+
+def _agent2_backtest_repair_prompt(
+    *,
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any],
+    locator: dict[str, Any],
+    context_pack: dict[str, Any],
+    failed_status: dict[str, Any],
+    raw_output_dir: Path,
+) -> str:
+    payload = {
+        "task": "上一版 trial/code 已通过路径、compile、runtime call contract 静态校验，但最小回测训练或输出标准化失败。请根据完整源码和日志修复，并首选返回完整目标文件 files 包。",
+        "preferred_yaml_schema": {
+            "files": [{"path": "train.py", "content": "<完整修复后的目标文件源码>"}],
+            "change_summary": "what runtime/standardization failure was fixed",
+            "expected_training_path": "why current train_command should now run and produce output_contract files",
+            "entrypoint_import_chain_checked": True,
+        },
+        "hard_rules": [
+            "Only modify copied files under trial code/; path must be basename.",
+            "Do not modify labels, data split, metrics, model family, loss/objective, or original experiment source.",
+            "Preserve train.py as the single process entrypoint.",
+            "Fix the concrete runtime or output-contract error from train_log/eval_log; do not regenerate an unrelated pipeline.",
+            "Return YAML only, without Markdown.",
+        ],
+        "primary_feature_change": (_agent2_primary_feature_changes(plan) or [{}])[0],
+        "experiment_plan": _compact_experiment_plan(plan),
+        "agent2_execution_plan": execution_plan,
+        "source_locator": _compact_agent2_source_locator(locator),
+        "failed_status": _backtest_failure_status_for_prompt(failed_status),
+        "train_log": _read_text_for_prompt(Path(str(failed_status.get("train_log_path") or ""))),
+        "eval_log": _read_text_for_prompt(Path(str(failed_status.get("eval_log_path") or ""))),
+        "last_agent2_code_package": _latest_agent2_package_content(raw_output_dir),
+        "context_pack": context_pack,
+    }
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+
+
+def _backtest_failure_status_for_prompt(status: dict[str, Any]) -> dict[str, Any]:
+    keys = [
+        "train_success",
+        "eval_success",
+        "train_returncode",
+        "eval_returncode",
+        "failure_stage",
+        "error",
+        "train_command",
+        "output_contract_path",
+        "real_output_dir",
+        "agent2_backtest_attempts",
+    ]
+    return {key: status.get(key) for key in keys if key in status}
+
+
+def _read_text_for_prompt(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def _latest_agent2_package_content(raw_output_dir: Path) -> str:
+    if not raw_output_dir.exists():
+        return ""
+    for path in sorted(raw_output_dir.glob("*.yaml"), reverse=True):
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if data.get("step") in {"GenerateCodeEdits", "RepairCodeEdits", "RepairBacktestFailure"}:
+            content = str(data.get("content") or "")
+            if content.strip():
+                return content
+    return ""
 
 
 def _train_log_header(command: list[str], manifest: dict[str, Any], real_outputs: Path) -> str:
@@ -368,7 +689,7 @@ def _csv_headers(path: Path) -> set[str]:
 
 def _normalize_experiment_plan_for_trial(plan: dict[str, Any], source_text: str, trial_id: str, source_entrypoint: str) -> dict[str, Any]:
     validation: list[dict[str, Any]] = []
-    changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
+    changes = _agent2_primary_feature_changes(plan)
     normalized_changes: list[dict[str, Any]] = []
     for change in changes:
         normalized = dict(change)
@@ -384,6 +705,31 @@ def _normalize_experiment_plan_for_trial(plan: dict[str, Any], source_text: str,
     if validation:
         plan["plan_validation"] = validation
     return plan
+
+
+def _agent2_primary_feature_changes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Agent2 runs one focused feature experiment for the current trial."""
+    changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
+    if changes:
+        return [dict(changes[0])]
+
+    candidates = [item for item in plan.get("candidate_experiments", []) or [] if isinstance(item, dict)]
+    candidates_with_actions = [item for item in candidates if isinstance(item.get("feature_actions"), list) and item["feature_actions"]]
+    if candidates_with_actions:
+        top = min(candidates_with_actions, key=lambda item: _candidate_priority(item))
+        first_action = next((action for action in top.get("feature_actions", []) if isinstance(action, dict)), None)
+        return [dict(first_action)] if first_action else []
+
+    return []
+
+
+def _candidate_priority(candidate: dict[str, Any]) -> tuple[int, str]:
+    raw_priority = candidate.get("priority", 9999)
+    try:
+        priority = int(raw_priority)
+    except Exception:
+        priority = 9999
+    return priority, str(candidate.get("experiment_id") or candidate.get("title") or "")
 
 
 def _ensure_feature_audit_tokens(change: dict[str, Any]) -> None:
@@ -1061,6 +1407,17 @@ def _audit_feature_application(plan: dict[str, Any], code_dir: Path, wrapper: Pa
     for feature in features:
         _attach_entrypoint_reachability(feature, wrapper, code_files)
     success = all(bool(item.get("applied")) for item in features)
+    modified_files = modification.get("modified_files", []) or []
+    cli_only_variation = modification.get("accepted_schema") == "train_command_args" or modification.get("source") == "plan_cli_args"
+    if not modified_files and not cli_only_variation:
+        success = False
+        for feature in features:
+            if feature.get("applied"):
+                feature["stale_evidence_warning"] = (
+                    "evidence exists in copied code, but Agent2 produced no valid modified trial files in this run"
+                )
+            feature["applied"] = False
+            feature["failure_reason"] = "Agent2 produced no valid modified trial files for this requested feature"
     evidence_files = sorted(
         {
             str(evidence.get("path"))
@@ -1073,9 +1430,13 @@ def _audit_feature_application(plan: dict[str, Any], code_dir: Path, wrapper: Pa
         "success": success,
         "reason": "all requested feature changes have executable evidence"
         if success
-        else "one or more requested feature changes have no executable evidence",
+        else (
+            "Agent2 produced no valid modified trial files for requested feature changes"
+            if not modified_files and not cli_only_variation
+            else "one or more requested feature changes have no executable evidence"
+        ),
         "features": features,
-        "modified_files": modification.get("modified_files", []),
+        "modified_files": modified_files,
         "feature_evidence_files": evidence_files,
         "entrypoint_import_chain_checked": True,
         "audit_path": audit_path.as_posix(),
@@ -1641,6 +2002,23 @@ def _is_sample_weight_wiring_change(change: dict[str, Any]) -> bool:
     return "sample_weight" in combined or "train_weight" in combined or "训练权重" in combined
 
 
+def _is_zero_history_flag_change(change: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(change.get(key) or "")
+        for key in ("feature_name", "feature_slug", "feature_type", "construction")
+    ).lower()
+    tokens = " ".join(str(item).lower() for item in change.get("audit_tokens", []) or [])
+    combined = f"{text} {tokens}"
+    if "zero_history_flag" in combined:
+        return True
+    zero_terms = ("true_pos_cnt == 0", "true_pos_cnt==0", "label_col == 0", "target_col == 0")
+    history_terms = ("past 14", "过去 14", "14 天", "14天", "rolling")
+    threshold_terms = (">=10", ">= 10", "至少10", "至少 10")
+    return ("zero" in combined or "为0" in combined or "== 0" in combined) and any(
+        term in combined for term in history_terms
+    ) and any(term in combined for term in threshold_terms + zero_terms)
+
+
 def _call_functions_include_sum(node: ast.Call) -> bool:
     for keyword in node.keywords:
         if keyword.arg != "functions":
@@ -1886,6 +2264,7 @@ def _modify_trial_code_with_agent2(
     llm_client: Any | None,
 ) -> dict[str, Any]:
     editable_files = _editable_code_files(code_dir, wrapper)
+    raw_output_dir = code_dir.parent / "audit" / "agent2_llm_raw"
     locator = _build_agent2_source_locator(code_dir, plan, execution_plan, wrapper)
     (code_dir / "agent2_source_locator.yaml").write_text(
         yaml.safe_dump(locator, allow_unicode=True, sort_keys=False),
@@ -1929,8 +2308,19 @@ def _modify_trial_code_with_agent2(
     if callable(getattr(llm_client, "available", None)) and not llm_client.available():
         return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is unavailable"}
 
+    full_context = _build_agent2_context_pack(code_dir, locator, plan, compact=False)
+    if full_context.get("context_too_large"):
+        reason = str(full_context.get("failure_reason") or "context_too_large")
+        return {
+            **base_record,
+            "notes": [reason],
+            "code_generation_failure_reason": reason,
+            "failure_categories": ["context_too_large"],
+            "normalized_rejections": [{"path": "", "reason": reason, "category": "context_too_large"}],
+        }
+
     attempts: list[dict[str, Any]] = []
-    planning_context = _build_agent2_context_pack(code_dir, locator, plan, compact=True)
+    planning_context = full_context
     planning_prompt = _agent2_planning_prompt(plan, execution_plan, locator, planning_context)
     plan_call = _call_agent2_llm(
         llm_client,
@@ -1939,6 +2329,7 @@ def _modify_trial_code_with_agent2(
         step="LocateCodeChangePlan",
         attempt_index=1,
         stream=False,
+        raw_output_dir=raw_output_dir,
     )
     attempts.append(plan_call)
     llm_change_plan = _truncate(plan_call.get("content", ""), 4000)
@@ -1947,9 +2338,31 @@ def _modify_trial_code_with_agent2(
     rejected_files: list[dict[str, str]] = []
     failure_history: list[dict[str, Any]] = []
     notes: list[str] = []
+
+    def accept_package(package: dict[str, Any], stage_result: dict[str, Any]) -> dict[str, Any]:
+        _copy_staged_modified_files(stage_result["staging_dir"], code_dir, stage_result["modified_files"])
+        _cleanup_staging_dir(stage_result["staging_dir"])
+        return {
+            "source": "llm_edits" if package.get("edits") else "llm_multi_file",
+            "modified_files": sorted(stage_result["modified_files"]),
+            "rejected_files": rejected_files,
+            "fallback_used": False,
+            "editable_files": sorted(editable_files),
+            "notes": notes,
+            "source_locator_path": (code_dir / "agent2_source_locator.yaml").as_posix(),
+            "attempts": attempts,
+            "accepted_schema": "edits" if package.get("edits") else "files",
+            "code_generation_success": True,
+            "code_generation_failure_reason": "",
+            "failure_categories": [],
+            "normalized_rejections": [],
+            "repair_guidance_history": [_sanitize_agent2_failure(item) for item in failure_history],
+            **_agent2_train_py_reason_fields(package, stage_result["modified_files"]),
+        }
+
     for attempt_index in range(1, AGENT2_CODEGEN_MAX_ATTEMPTS + 1):
         compact = attempt_index > 1
-        context_pack = _build_agent2_context_pack(code_dir, locator, plan, compact=compact)
+        context_pack = full_context
         prompt = _agent2_codegen_prompt(
             plan,
             execution_plan,
@@ -1966,109 +2379,79 @@ def _modify_trial_code_with_agent2(
             step="GenerateCodeEdits",
             attempt_index=attempt_index,
             stream=True,
+            raw_output_dir=raw_output_dir,
         )
         attempts.append(result_info)
         package = _parse_agent2_code_package(result_info.get("content", ""))
         if not package:
             last_failure = result_info.get("error") or "LLM did not return a valid YAML edits/files package."
-            failure_history.append(
-                _attach_agent2_failure_context(
-                    {
-                        "success": False,
-                        "failure_reason": last_failure,
-                        "rejected_files": [{"path": "", "reason": last_failure}],
-                    }
-                )
+            stage_result = _attach_agent2_failure_context(
+                {
+                    "success": False,
+                    "failure_reason": last_failure,
+                    "rejected_files": [{"path": "", "reason": last_failure}],
+                }
             )
-            continue
-        stage_result = _stage_agent2_code_package(
-            code_dir=code_dir,
-            wrapper=wrapper,
-            plan=plan,
-            resource_context=resource_context,
-            editable_files=editable_files,
-            package=package,
-        )
-        rejected_files.extend(stage_result.get("rejected_files", []))
-        notes.extend(_package_notes(package))
-        if stage_result.get("success"):
-            _copy_staged_modified_files(stage_result["staging_dir"], code_dir, stage_result["modified_files"])
-            _cleanup_staging_dir(stage_result["staging_dir"])
-            return {
-                "source": "llm_edits" if package.get("edits") else "llm_multi_file",
-                "modified_files": sorted(stage_result["modified_files"]),
-                "rejected_files": rejected_files,
-                "fallback_used": False,
-                "editable_files": sorted(editable_files),
-                "notes": notes,
-                "source_locator_path": (code_dir / "agent2_source_locator.yaml").as_posix(),
-                "attempts": attempts,
-                "accepted_schema": "edits" if package.get("edits") else "files",
-                "code_generation_success": True,
-                "code_generation_failure_reason": "",
-                "failure_categories": [],
-                "normalized_rejections": [],
-                "repair_guidance_history": [_sanitize_agent2_failure(item) for item in failure_history],
-                **_agent2_train_py_reason_fields(package, stage_result["modified_files"]),
-            }
-        last_failure = stage_result.get("failure_reason") or last_failure
-        failure_history.append(stage_result)
-        _cleanup_staging_dir(stage_result.get("staging_dir", code_dir / "_agent2_staging"))
-        if attempt_index < AGENT2_CODEGEN_MAX_ATTEMPTS:
+            failure_history.append(stage_result)
+        else:
+            stage_result = _stage_agent2_code_package(
+                code_dir=code_dir,
+                wrapper=wrapper,
+                plan=plan,
+                resource_context=resource_context,
+                editable_files=editable_files,
+                package=package,
+            )
+            rejected_files.extend(stage_result.get("rejected_files", []))
+            notes.extend(_package_notes(package))
+            if stage_result.get("success"):
+                return accept_package(package, stage_result)
+            last_failure = stage_result.get("failure_reason") or last_failure
+            failure_history.append(stage_result)
+            _cleanup_staging_dir(stage_result.get("staging_dir", code_dir / "_agent2_staging"))
+
+        repair_stage_result = stage_result
+        for repair_attempt_index in range(1, AGENT2_REPAIR_MAX_ATTEMPTS + 1):
             repair_prompt = _agent2_repair_prompt(plan, locator, context_pack, stage_result, failure_history)
             repair_info = _call_agent2_llm(
                 llm_client,
                 "你是 ComboScope Agent2。请只返回修复后的 YAML edits 或 files 包。",
                 repair_prompt,
                 step="RepairCodeEdits",
-                attempt_index=attempt_index,
+                attempt_index=repair_attempt_index,
                 stream=True,
+                raw_output_dir=raw_output_dir,
             )
             attempts.append(repair_info)
             repair_package = _parse_agent2_code_package(repair_info.get("content", ""))
             if not repair_package:
+                last_failure = repair_info.get("error") or "LLM did not return a valid YAML edits/files package."
                 repair_failure = _attach_agent2_failure_context(
                     {
                         "success": False,
-                        "failure_reason": repair_info.get("error") or "LLM did not return a valid YAML edits/files package.",
+                        "failure_reason": last_failure,
                         "rejected_files": [{"path": "", "reason": repair_info.get("error") or "invalid YAML edits/files package"}],
                     }
                 )
                 failure_history.append(repair_failure)
-            if repair_package:
-                repair_stage = _stage_agent2_code_package(
-                    code_dir=code_dir,
-                    wrapper=wrapper,
-                    plan=plan,
-                    resource_context=resource_context,
-                    editable_files=editable_files,
-                    package=repair_package,
-                )
-                rejected_files.extend(repair_stage.get("rejected_files", []))
-                notes.extend(_package_notes(repair_package))
-                if repair_stage.get("success"):
-                    _copy_staged_modified_files(repair_stage["staging_dir"], code_dir, repair_stage["modified_files"])
-                    _cleanup_staging_dir(repair_stage["staging_dir"])
-                    return {
-                        "source": "llm_edits" if repair_package.get("edits") else "llm_multi_file",
-                        "modified_files": sorted(repair_stage["modified_files"]),
-                        "rejected_files": rejected_files,
-                        "fallback_used": False,
-                        "editable_files": sorted(editable_files),
-                        "notes": notes,
-                        "source_locator_path": (code_dir / "agent2_source_locator.yaml").as_posix(),
-                        "attempts": attempts,
-                        "accepted_schema": "edits" if repair_package.get("edits") else "files",
-                        "code_generation_success": True,
-                        "code_generation_failure_reason": "",
-                        "failure_categories": [],
-                        "normalized_rejections": [],
-                        "repair_guidance_history": [_sanitize_agent2_failure(item) for item in failure_history],
-                        **_agent2_train_py_reason_fields(repair_package, repair_stage["modified_files"]),
-                    }
-                last_failure = repair_stage.get("failure_reason") or last_failure
-                failure_history.append(repair_stage)
-                _cleanup_staging_dir(repair_stage.get("staging_dir", code_dir / "_agent2_staging"))
+                stage_result = repair_failure
+                continue
+            repair_stage_result = _stage_agent2_code_package(
+                code_dir=code_dir,
+                wrapper=wrapper,
+                plan=plan,
+                resource_context=resource_context,
+                editable_files=editable_files,
+                package=repair_package,
+            )
+            rejected_files.extend(repair_stage_result.get("rejected_files", []))
+            notes.extend(_package_notes(repair_package))
+            if repair_stage_result.get("success"):
+                return accept_package(repair_package, repair_stage_result)
+            last_failure = repair_stage_result.get("failure_reason") or last_failure
+            failure_history.append(repair_stage_result)
+            _cleanup_staging_dir(repair_stage_result.get("staging_dir", code_dir / "_agent2_staging"))
+            stage_result = repair_stage_result
 
     return {
         **base_record,
@@ -2262,6 +2645,8 @@ def _deterministic_feature_package(code_dir: Path, editable_files: set[str], pla
     template_names = []
     if any(_is_rolling_sum_change(change) for change in changes):
         template_names.append("rolling_stat")
+    if any(_is_zero_history_flag_change(change) for change in changes):
+        template_names.append("zero_history_flag")
     if any(_is_sample_weight_wiring_change(change) for change in changes):
         template_names.append("sample_weight_wiring")
 
@@ -2282,6 +2667,11 @@ def _deterministic_feature_package(code_dir: Path, editable_files: set[str], pla
             if patched and patched != updated:
                 updated = patched
                 applied_templates.append("rolling_stat")
+        if "zero_history_flag" in template_names:
+            patched = _add_zero_history_flag_to_build_features_source(updated)
+            if patched and patched != updated:
+                updated = patched
+                applied_templates.append("zero_history_flag")
         if "sample_weight_wiring" in template_names:
             patched = _wire_existing_sample_weight_to_fit_source(updated)
             if patched and patched != updated:
@@ -2389,6 +2779,64 @@ def _add_rolling_sum_to_build_features_source(source: str) -> str | None:
     return "\n".join(lines) + ("\n" if source.endswith("\n") else "") if changed else None
 
 
+def _add_zero_history_flag_to_build_features_source(source: str) -> str | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    target = _find_function_node(tree, "build_features")
+    if target is None:
+        return None
+    lines = source.splitlines()
+    start = int(getattr(target, "lineno", 1)) - 1
+    end = int(getattr(target, "end_lineno", len(lines)))
+    function_text = "\n".join(lines[start:end])
+    if "zero_history_flag" in function_text:
+        return None
+    required_tokens = ["label_col", "date_col", "group_cols", "history_gap_days"]
+    if not all(token in function_text for token in required_tokens):
+        return None
+    if "pd." not in source:
+        return None
+    insert_at = _feature_cols_assignment_line(lines, start, end)
+    if insert_at is None:
+        insert_at = _first_return_line(lines, start, end)
+    if insert_at is None:
+        return None
+    indent = lines[insert_at][: len(lines[insert_at]) - len(lines[insert_at].lstrip())]
+    block = [
+        'zero_history_col = "zero_history_flag"',
+        "zero_history_window = 14",
+        "zero_history_threshold = 10",
+        "zero_history_group_cols = group_cols if group_cols else [date_col]",
+        "zero_history_source = pd.to_numeric(df[label_col], errors=\"coerce\").fillna(0).eq(0).astype(int)",
+        "safe_gap = max(int(history_gap_days), 1)",
+        "if zero_history_group_cols == [date_col]:",
+        "    df[zero_history_col] = (",
+        "        zero_history_source.shift(safe_gap)",
+        "        .rolling(window=zero_history_window, min_periods=1)",
+        "        .sum()",
+        "        .ge(zero_history_threshold)",
+        "        .astype(int)",
+        "    )",
+        "else:",
+        '    zero_history_tmp_col = "__zero_history_flag_source"',
+        "    df[zero_history_tmp_col] = zero_history_source",
+        "    df[zero_history_col] = df.groupby(zero_history_group_cols, sort=False)[zero_history_tmp_col].transform(",
+        "        lambda s: (",
+        "            s.shift(safe_gap)",
+        "            .rolling(window=zero_history_window, min_periods=1)",
+        "            .sum()",
+        "            .ge(zero_history_threshold)",
+        "            .astype(int)",
+        "        )",
+        "    )",
+        "    df = df.drop(columns=[zero_history_tmp_col])",
+    ]
+    lines[insert_at:insert_at] = [indent + line if line else "" for line in block] + [""]
+    return "\n".join(lines) + ("\n" if source.endswith("\n") else "")
+
+
 def _wire_existing_sample_weight_to_fit_source(source: str) -> str | None:
     if "sample_weight" not in source:
         return None
@@ -2443,6 +2891,21 @@ def _function_text_containing_line(tree: ast.AST, lines: list[str], line_number:
 def _first_line_containing(lines: list[str], start: int, end: int, needle: str) -> int | None:
     for index in range(start, end):
         if needle in lines[index]:
+            return index
+    return None
+
+
+def _feature_cols_assignment_line(lines: list[str], start: int, end: int) -> int | None:
+    for index in range(start, end):
+        stripped = lines[index].strip()
+        if stripped.startswith("feature_cols") and "=" in stripped:
+            return index
+    return None
+
+
+def _first_return_line(lines: list[str], start: int, end: int) -> int | None:
+    for index in range(start, end):
+        if lines[index].lstrip().startswith("return "):
             return index
     return None
 
@@ -2769,56 +3232,116 @@ def _infer_insert_points(path: Path, source: str) -> list[dict[str, Any]]:
 
 
 def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: dict[str, Any], *, compact: bool) -> dict[str, Any]:
-    snippet_limit = 1200 if compact else 3200
-    max_snippets = 4 if compact else 8
     files: list[dict[str, Any]] = []
-    for file_info in locator.get("candidate_files", []):
-        path = code_dir / str(file_info.get("path", ""))
+    total_source_chars = 0
+    for path in sorted(code_dir.glob("*.py")):
         if not path.exists() or not path.is_file():
             continue
         source = path.read_text(encoding="utf-8", errors="ignore")
-        snippets: list[dict[str, Any]] = []
-        for func in file_info.get("candidate_functions", [])[:max_snippets]:
-            snippet = _slice_lines(source, int(func["line"]), int(func["end_line"]))
-            snippets.append(
-                {
-                    "function": func["name"],
-                    "signature": func.get("signature", ""),
-                    "accepted_keywords": func.get("accepted_keywords", []),
-                    "call_keywords": func.get("call_keywords", []),
-                    "return_arities": func.get("return_arities", []),
-                    "line": func["line"],
-                    "end_line": func["end_line"],
-                    "reasons": func.get("reasons", []),
-                    "source": _truncate(snippet, snippet_limit),
-                }
-            )
+        total_source_chars += len(source)
+        file_info = next(
+            (item for item in locator.get("candidate_files", []) if str(item.get("path") or "") == path.name),
+            {},
+        )
         files.append(
             {
                 "path": path.name,
-                "outline": file_info.get("outline", [])[:40 if compact else 80],
-                "insert_points": file_info.get("insert_points", [])[:12 if compact else 30],
-                "candidate_signatures": [
-                    {
-                        "function": item.get("name"),
-                        "signature": item.get("signature"),
-                        "accepted_keywords": item.get("accepted_keywords", []),
-                        "call_keywords": item.get("call_keywords", []),
-                    }
-                    for item in file_info.get("candidate_functions", [])[:max_snippets]
-                ],
-                "snippets": snippets,
+                "source_chars": len(source),
+                "source": source,
+                "imports": _python_imports_index(source),
+                "functions": _python_function_index(path, source, code_dir),
+                "call_graph": _python_function_call_graph(source),
+                "argparse_args": _argparse_args_index(source),
+                "output_write_hints": _output_write_hints(source),
+                "outline": file_info.get("outline", []),
+                "insert_points": file_info.get("insert_points", []),
+                "candidate_functions": file_info.get("candidate_functions", []),
             }
         )
+    if total_source_chars > AGENT2_CONTEXT_CHAR_LIMIT:
+        return {
+            "context_too_large": True,
+            "failure_reason": (
+                f"context_too_large: trial Python source has {total_source_chars} chars, "
+                f"limit is {AGENT2_CONTEXT_CHAR_LIMIT}"
+            ),
+            "total_source_chars": total_source_chars,
+            "source_char_limit": AGENT2_CONTEXT_CHAR_LIMIT,
+            "files": [{"path": item["path"], "source_chars": item["source_chars"]} for item in files],
+        }
     return {
         "prompt_policy": {
             "compact": compact,
-            "max_chars": AGENT2_COMPACT_CONTEXT_CHAR_LIMIT if compact else AGENT2_CONTEXT_CHAR_LIMIT,
-            "do_not_request_full_files_unless_necessary": True,
+            "max_source_chars": AGENT2_CONTEXT_CHAR_LIMIT,
+            "full_trial_python_sources": True,
+            "do_not_modify_original_experiment_source": True,
         },
         "feature_changes": plan.get("changes", []),
+        "total_source_chars": total_source_chars,
+        "train_entrypoints": locator.get("train_entrypoints", []),
+        "reachable_dependency_functions": locator.get("reachable_dependency_functions", []),
+        "signature_constraints": locator.get("signature_constraints", []),
+        "existing_cli_args": locator.get("existing_cli_args", []),
+        "cli_consumption_evidence": locator.get("cli_consumption_evidence", []),
+        "fast_path_candidates": locator.get("fast_path_candidates", []),
         "files": files,
     }
+
+
+def _python_imports_index(source: str) -> list[dict[str, Any]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    imports: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.append(
+                {
+                    "line": node.lineno,
+                    "type": "import",
+                    "names": [alias.asname or alias.name for alias in node.names],
+                }
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imports.append(
+                {
+                    "line": node.lineno,
+                    "type": "from_import",
+                    "module": node.module or "",
+                    "names": [alias.asname or alias.name for alias in node.names],
+                }
+            )
+    return imports
+
+
+def _python_function_call_graph(source: str) -> dict[str, list[str]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    graph: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        calls = sorted(
+            {
+                _call_name(child.func)
+                for child in ast.walk(node)
+                if isinstance(child, ast.Call) and _call_name(child.func)
+            }
+        )
+        graph[node.name] = calls[:80]
+    return graph
+
+
+def _output_write_hints(source: str) -> list[dict[str, Any]]:
+    hints: list[dict[str, Any]] = []
+    for index, line in enumerate(source.splitlines(), start=1):
+        lowered = line.lower()
+        if any(token in lowered for token in ("to_csv", "csv.writer", "open(", "output_dir", "real_output_dir")):
+            hints.append({"line": index, "snippet": line.strip()})
+    return hints[:80]
 
 
 def _agent2_planning_prompt(
@@ -2827,25 +3350,26 @@ def _agent2_planning_prompt(
     locator: dict[str, Any],
     context_pack: dict[str, Any],
 ) -> str:
+    primary_change = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "基于 forecast/experiment plan、静态 locator 和代码片段，输出本轮 trial 副本需要修改哪些文件/函数。必须同时检查 train.py 和 copied dependencies；不要写代码。",
+        "task": "基于 context_pack 中 trial/code 的完整 Python 源码，自行判断为实现 primary_feature_change 需要修改哪些 trial 副本文件/函数。不要写代码，不要处理其它候选建议。",
         "required_yaml_schema": {
             "change_plan": [
-                {"path": "util.py", "function": "build_features", "reason": "construct feature column"},
-                {"path": "train.py", "function": "parse_args/run path", "reason": "wire feature, defaults, preset, or explain no change"},
+                {"path": "train.py or util.py", "functions": ["main", "build_features"], "reason": "why this file/function is the correct edit target"},
             ],
             "train_py_decision": "modify train.py or leave unchanged with reason",
-            "entrypoint_import_chain": "how train.py imports/calls dependency functions such as util.py::build_features",
-            "locator_reasoning": "identify feature_cols_builders, train_entrypoints, reachable dependency functions, signature constraints, existing CLI, and fast_path_candidates used or rejected for this plan",
+            "entrypoint_import_chain": "how train.py reaches modified code, using imports/calls visible in full source",
+            "locator_reasoning": "identify the smallest complete-file replacement target(s) and any signature/return constraints to preserve",
             "notes": ["short rationale"],
         },
         "trial_codegen_rules": _agent2_codegen_skill_rules(),
+        "primary_feature_change": primary_change[0] if primary_change else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "agent2_execution_plan": execution_plan,
-        "source_locator": locator,
+        "source_locator": _compact_agent2_source_locator(locator),
         "context_pack": context_pack,
     }
-    return _bounded_yaml_dump(payload, AGENT2_COMPACT_CONTEXT_CHAR_LIMIT)
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
 def _agent2_codegen_prompt(
@@ -2858,31 +3382,48 @@ def _agent2_codegen_prompt(
     repair_guidance: dict[str, Any] | None = None,
     compact: bool,
 ) -> str:
+    primary_change = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "根据 forecast_report/experiment_plan 修改 trial 代码副本以真实实现建议。fast path 只是安全阀；未命中时必须返回最小 YAML edits 包，并同步检查 train.py 和依赖模块调用链。",
-        "valid_edit_type_examples": [
-            {"path": "util.py", "type": "append_module_code", "content": "def helper(...):\n    ..."},
-            {"path": "util.py", "type": "replace_function", "function": "build_features", "content": "def build_features(...):\n    ..."},
-            {"path": "train.py", "type": "replace_function", "function": "parse_args", "content": "def parse_args(...):\n    ..."},
-        ],
-        "required_yaml_schema": {
-            "edits": [
-                {"path": "util.py", "type": "append_module_code", "content": "<helper function source>"},
-                {"path": "util.py", "type": "replace_function", "function": "build_features", "content": "<complete function source>"},
+        "task": "只实现 primary_feature_change。基于 context_pack 中 trial/code 的完整源码选择修改文件，首选返回完整目标文件 files 包；不要实现其它候选建议或重写训练流程。",
+        "preferred_yaml_schema": {
+            "files": [
+                {
+                    "path": "train.py",
+                    "content": "<完整修改后的 train.py 或其它目标 .py 文件源码>",
+                }
             ],
-            "train_py_changed_reason": "required if train.py is edited; describe the wiring/default/preset change",
+            "change_summary": "what changed and why it implements the requested feature",
+            "expected_training_path": "how train.py reaches the modified code and why the current train_command should run",
+            "train_py_changed_reason": "required if train.py is edited; describe wiring/default/preset/output-path change",
             "train_py_unchanged_reason": "required if train.py is not edited; explain how train.py imports/calls the changed dependency",
             "entrypoint_import_chain_checked": True,
             "notes": ["what changed"],
         },
-        "accepted_edit_types": ["replace_function", "append_module_code"],
+        "legacy_yaml_schema_still_allowed": {
+            "edits": [
+                {"path": "util.py", "type": "add_feature_column_in_function", "function": "build_features", "content": "<small code block>"}
+            ]
+        },
+        "valid_edit_type_examples": [
+            {"path": "util.py", "type": "append_module_code", "content": "def helper(...):\n    ..."},
+            {"path": "util.py", "type": "add_feature_column_in_function", "function": "build_features", "content": "feature_col = 'new_feature'\ndf[feature_col] = ..."},
+            {"path": "util.py", "type": "insert_before_return", "function": "build_features", "content": "df['new_feature'] = ..."},
+            {"path": "util.py", "type": "insert_after_line", "line": 120, "content": "df['new_feature'] = ..."},
+            {"path": "util.py", "type": "replace_lines", "start_line": 120, "end_line": 121, "content": "df['new_feature'] = ..."},
+            {"path": "util.py", "type": "replace_function", "function": "build_features", "content": "def build_features(...):\n    ..."},
+            {"path": "train.py", "type": "replace_function", "function": "parse_args", "content": "def parse_args(...):\n    ..."},
+        ],
+        "accepted_edit_types": _agent2_edit_types_for_prompt(),
         "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
         "guardrails": [
             "path must be basename under trial code/ only.",
-            "Every edits item must include type exactly equal to replace_function or append_module_code.",
-            "Use source_locator.feature_cols_builders, train_entrypoints, reachable_dependency_functions, signature_constraints, existing_cli_args, cli_consumption_evidence, and fast_path_candidates before choosing an edit target.",
+            "Prefer returning full files for every modified .py file. Legacy edits are allowed only for small local changes.",
+            "Every legacy edits item must include one accepted type.",
+            "Use the complete source in context_pack.files[].source plus train_entrypoints, reachable_dependency_functions, signature_constraints, existing_cli_args, cli_consumption_evidence, and fast_path_candidates before choosing an edit target.",
             "fast_path_candidates are hints only; do not invent new deterministic business templates from them.",
-            "Prefer minimal edits to an existing feature builder, CLI wiring, or existing helper; avoid full-file files packages unless a small edit cannot express the change.",
+            "Make the smallest source change that is likely to pass the current train_command and output_contract, but return the full modified target file when using files.",
+            "Implement only primary_feature_change; ignore lower-priority candidate_experiments and extra suggested features.",
+            "Use existing function parameters such as label_col, target_col, date_col, id_cols, group_cols, or args instead of hardcoding evaluation-output column names when source code already provides these parameters.",
             "Do not map natural-language recommendations to broad function rewrites; make the smallest executable edit that implements the requested behavior.",
             "Do not rewrite the full training pipeline.",
             "Do not modify original experiment source.",
@@ -2897,25 +3438,20 @@ def _agent2_codegen_prompt(
             "replace_function content must preserve the original function signature, existing keyword calls, defaults, and return arity.",
             "Prefer inserting the new feature near the existing feature construction path instead of rewriting unrelated training logic.",
             "Feature column or helper names should include feature_name or a clear token derived from it so audit can find executable evidence.",
+            "The generated code must run through the current train_command and produce files matching output_contract prediction/actual fields.",
         ],
-        "trial_codegen_rules": _agent2_codegen_skill_rules(),
+        "trial_codegen_rules": _agent2_codegen_skill_rules(
+            (repair_guidance or {}).get("failure_categories", []) if isinstance(repair_guidance, dict) else []
+        ),
+        "primary_feature_change": primary_change[0] if primary_change else {},
         "experiment_plan": _compact_experiment_plan(plan),
         "agent2_execution_plan": execution_plan,
         "llm_change_plan": llm_change_plan,
         "repair_guidance_from_previous_failures": repair_guidance or {},
-        "source_locator": locator
-        if not compact
-        else {
-            "candidate_files": locator.get("candidate_files", []),
-            "feature_cols_builders": locator.get("feature_cols_builders", []),
-            "train_entrypoints": locator.get("train_entrypoints", []),
-            "reachable_dependency_functions": locator.get("reachable_dependency_functions", []),
-            "signature_constraints": locator.get("signature_constraints", []),
-            "fast_path_candidates": locator.get("fast_path_candidates", []),
-        },
+        "source_locator": _compact_agent2_source_locator(locator),
         "context_pack": context_pack,
     }
-    return _bounded_yaml_dump(payload, AGENT2_COMPACT_CONTEXT_CHAR_LIMIT if compact else AGENT2_CONTEXT_CHAR_LIMIT)
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
 def _agent2_repair_prompt(
@@ -2926,32 +3462,33 @@ def _agent2_repair_prompt(
     failure_history: list[dict[str, Any]],
 ) -> str:
     repair_guidance = _agent2_repair_guidance(failure_history, locator, plan)
+    primary_change = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版 edits 未通过编译或特征应用审计。只返回修复后的 YAML edits/files 包。",
+        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复 primary_feature_change，首选返回修复后的完整目标文件 files 包。",
         "repair_priorities": [
-            "If failure mentions unsupported edit type, every edits item must include type exactly replace_function or append_module_code.",
+            "If failure mentions unsupported edit type, every edits item must include one accepted edit type; prefer narrow edits.",
             "If failure mentions signature incompatible, preserve every original parameter and existing keyword call.",
+            "If failure mentions runtime call contract, fix the exact helper/function call so required parameters are passed and unknown keywords are removed.",
             "If failure mentions no executable evidence, construct or consume a real feature column/helper/CLI path containing the requested feature token.",
             "If failure says evidence is not reachable from train.py, modify train.py or the dependency call chain so train.py imports and calls the changed path.",
             "If audit did not recognize a new feature column, use a direct or traceable column name containing the feature token, such as feature_col = f'{feature_name}_...' followed by df[feature_col] = ...",
             "If a helper was added, call it from an existing train or feature-building path.",
             "If required_corrections includes original_signature, copy that signature exactly before changing function body.",
+            "Use source code parameter names such as label_col/target_col/date_col/id_cols/group_cols/args when available; do not hardcode evaluation artifact columns unless the copied training source uses them.",
             "Use source_locator.signature_constraints and entrypoint_import_chain before editing; do not switch to full-file replacement unless unavoidable.",
             "Repair the concrete failure; do not regenerate an unrelated full training pipeline.",
         ],
-        "accepted_edit_types": ["replace_function", "append_module_code"],
-        "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
-        "trial_codegen_rules": _agent2_codegen_skill_rules(),
-        "experiment_plan": _compact_experiment_plan(plan),
-        "source_locator": {
-            "candidate_files": locator.get("candidate_files", []),
-            "feature_cols_builders": locator.get("feature_cols_builders", []),
-            "train_entrypoints": locator.get("train_entrypoints", []),
-            "reachable_dependency_functions": locator.get("reachable_dependency_functions", []),
-            "signature_constraints": locator.get("signature_constraints", []),
-            "fast_path_candidates": locator.get("fast_path_candidates", []),
+        "preferred_yaml_schema": {
+            "files": [{"path": "train.py", "content": "<完整修复后的目标文件源码>"}],
+            "change_summary": "what was fixed",
+            "expected_training_path": "why the repaired code should run",
         },
-        "context_pack": context_pack,
+        "accepted_edit_types": _agent2_edit_types_for_prompt(),
+        "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
+        "trial_codegen_rules": _agent2_codegen_skill_rules(repair_guidance.get("failure_categories", [])),
+        "primary_feature_change": primary_change[0] if primary_change else {},
+        "experiment_plan": _compact_experiment_plan(plan),
+        "source_locator": _compact_agent2_source_locator(locator),
         "repair_guidance": repair_guidance,
         "failure": {
             "failure_reason": stage_result.get("failure_reason"),
@@ -2959,32 +3496,95 @@ def _agent2_repair_prompt(
             "normalized_rejections": stage_result.get("normalized_rejections", []),
             "required_corrections": stage_result.get("required_corrections", []),
             "compile_errors": stage_result.get("compile_errors", []),
+            "contract_errors": stage_result.get("contract_errors", []),
             "audit": stage_result.get("audit", {}),
             "rejected_files": stage_result.get("rejected_files", []),
         },
         "all_previous_failures": [_sanitize_agent2_failure(item) for item in failure_history],
+        "context_pack": context_pack,
     }
-    return _bounded_yaml_dump(payload, AGENT2_COMPACT_CONTEXT_CHAR_LIMIT)
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
-def _agent2_codegen_skill_rules() -> str:
-    skill_path = Path(__file__).resolve().parents[2] / "skills" / "forecast-trial-codegen" / "SKILL.md"
+def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> str:
+    skill_dir = Path(__file__).resolve().parents[2] / "skills" / "forecast-trial-codegen"
+    skill_path = skill_dir / "SKILL.md"
     if not skill_path.exists():
         return ""
-    return _truncate(skill_path.read_text(encoding="utf-8", errors="ignore"), 6000)
+    sections = [_truncate(skill_path.read_text(encoding="utf-8", errors="ignore"), 2800)]
+    categories = {str(item) for item in failure_categories or []}
+    reference_map = {
+        "signature_incompatible": "signature-repair.md",
+        "runtime_contract_error": "runtime-contract-repair.md",
+        "no_executable_evidence": "feature-audit-repair.md",
+    }
+    for category, filename in reference_map.items():
+        if category not in categories:
+            continue
+        reference_path = skill_dir / "references" / filename
+        if reference_path.exists():
+            sections.append(_truncate(reference_path.read_text(encoding="utf-8", errors="ignore"), 1200))
+    return _truncate("\n\n".join(sections), 5200)
+
+
+def _agent2_edit_types_for_prompt() -> list[str]:
+    return [
+        *AGENT2_NARROW_EDIT_TYPES,
+        *[edit_type for edit_type in sorted(AGENT2_ACCEPTED_EDIT_TYPES) if edit_type not in AGENT2_NARROW_EDIT_TYPES],
+    ]
 
 
 def _compact_experiment_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    primary_changes = _agent2_primary_feature_changes(plan)
     return {
         "trial_id": plan.get("trial_id"),
         "scenario": plan.get("scenario"),
         "model_family": plan.get("model_family"),
         "objective": plan.get("objective"),
         "source_entrypoint": plan.get("source_entrypoint"),
-        "changes": plan.get("changes", []),
+        "changes": primary_changes,
         "editable_files": plan.get("editable_files", []),
         "expected_effect": plan.get("expected_effect"),
         "risk": plan.get("risk"),
+    }
+
+
+def _compact_agent2_source_locator(locator: dict[str, Any]) -> dict[str, Any]:
+    files: list[dict[str, Any]] = []
+    for file_info in locator.get("candidate_files", []) or []:
+        candidate_functions = []
+        for func in file_info.get("candidate_functions", []) or []:
+            candidate_functions.append(
+                {
+                    "name": func.get("name"),
+                    "line": func.get("line"),
+                    "end_line": func.get("end_line"),
+                    "signature": func.get("signature"),
+                    "accepted_keywords": func.get("accepted_keywords", []),
+                    "call_keywords": func.get("call_keywords", []),
+                    "return_arities": func.get("return_arities", []),
+                    "reasons": func.get("reasons", []),
+                }
+            )
+        files.append(
+            {
+                "path": file_info.get("path"),
+                "is_plan_location": file_info.get("is_plan_location"),
+                "candidate_functions": candidate_functions[:4],
+                "insert_points": (file_info.get("insert_points", []) or [])[:8],
+                "outline": (file_info.get("outline", []) or [])[:25],
+            }
+        )
+    return {
+        "feature_changes": _agent2_primary_feature_changes({"changes": locator.get("feature_changes", [])}),
+        "candidate_files": files[:3],
+        "feature_cols_builders": (locator.get("feature_cols_builders", []) or [])[:6],
+        "train_entrypoints": (locator.get("train_entrypoints", []) or [])[:6],
+        "reachable_dependency_functions": (locator.get("reachable_dependency_functions", []) or [])[:4],
+        "signature_constraints": (locator.get("signature_constraints", []) or [])[:12],
+        "existing_cli_args": (locator.get("existing_cli_args", []) or [])[:12],
+        "cli_consumption_evidence": (locator.get("cli_consumption_evidence", []) or [])[:8],
+        "fast_path_candidates": (locator.get("fast_path_candidates", []) or [])[:4],
     }
 
 
@@ -2996,6 +3596,7 @@ def _call_agent2_llm(
     step: str,
     attempt_index: int,
     stream: bool,
+    raw_output_dir: Path | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     try:
@@ -3010,18 +3611,60 @@ def _call_agent2_llm(
     except TypeError:
         result = llm_client.complete_with_usage(system_prompt, user_prompt, agent="Agent2", step=step)
     duration = getattr(result, "duration_seconds", time.perf_counter() - started)
-    return {
+    content = getattr(result, "content", "") or ""
+    call_record = {
         "step": step,
         "attempt_index": attempt_index,
         "prompt_chars": len(user_prompt),
         "timeout_seconds": getattr(result, "timeout_seconds", AGENT2_CODEGEN_TIMEOUT),
         "streaming_used": bool(getattr(result, "streaming_used", stream)),
         "duration_seconds": duration,
-        "success": bool(getattr(result, "success", False)) and bool(getattr(result, "content", "")),
+        "success": bool(getattr(result, "success", False)) and bool(content),
         "error": getattr(result, "error", None),
-        "content": getattr(result, "content", ""),
-        "output_chars": len(getattr(result, "content", "") or ""),
+        "content": content,
+        "output_chars": len(content),
     }
+    raw_path = _write_agent2_raw_llm_output(
+        raw_output_dir,
+        step=step,
+        attempt_index=attempt_index,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        call_record=call_record,
+    )
+    if raw_path:
+        call_record["raw_output_path"] = raw_path
+    return call_record
+
+
+def _write_agent2_raw_llm_output(
+    raw_output_dir: Path | None,
+    *,
+    step: str,
+    attempt_index: int,
+    system_prompt: str,
+    user_prompt: str,
+    call_record: dict[str, Any],
+) -> str:
+    if raw_output_dir is None:
+        return ""
+    raw_output_dir.mkdir(parents=True, exist_ok=True)
+    sequence = len(list(raw_output_dir.glob("*.yaml"))) + 1
+    safe_step = re.sub(r"[^0-9A-Za-z_]+", "_", step).strip("_") or "Agent2Call"
+    path = raw_output_dir / f"{sequence:02d}_{safe_step}_attempt{attempt_index}.yaml"
+    payload = {
+        "step": step,
+        "attempt_index": attempt_index,
+        "success": bool(call_record.get("success")),
+        "error": call_record.get("error"),
+        "prompt_chars": call_record.get("prompt_chars"),
+        "output_chars": call_record.get("output_chars"),
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt,
+        "content": call_record.get("content", ""),
+    }
+    path.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return path.as_posix()
 
 
 def _parse_agent2_code_package(content: str) -> dict[str, Any] | None:
@@ -3069,6 +3712,14 @@ def _normalized_rejections(stage_result: dict[str, Any]) -> list[dict[str, str]]
                 "category": "compile_error",
             }
         )
+    for item in stage_result.get("contract_errors", []) or []:
+        normalized.append(
+            {
+                "path": str(item.get("path") or ""),
+                "reason": str(item.get("reason") or "runtime call contract error"),
+                "category": "runtime_contract_error",
+            }
+        )
     audit = stage_result.get("audit") or {}
     for feature in audit.get("features", []) or []:
         if feature.get("applied"):
@@ -3090,6 +3741,8 @@ def _failure_categories(stage_result: dict[str, Any], normalized_rejections: lis
     categories = [str(item.get("category")) for item in normalized_rejections if item.get("category")]
     if stage_result.get("compile_errors"):
         categories.append("compile_error")
+    if stage_result.get("contract_errors"):
+        categories.append("runtime_contract_error")
     if stage_result.get("audit") and not stage_result.get("audit", {}).get("success", False):
         categories.append("no_executable_evidence")
     if not categories:
@@ -3107,6 +3760,10 @@ def _failure_category_from_reason(reason: str) -> str:
         return "path_format_error"
     if "compile" in lowered or "syntax error" in lowered:
         return "compile_error"
+    if "runtime call contract" in lowered or "missing required parameter" in lowered or "too many positional" in lowered:
+        return "runtime_contract_error"
+    if "context_too_large" in lowered:
+        return "context_too_large"
     if "no executable evidence" in lowered or "feature application audit" in lowered or "not reachable from train.py" in lowered:
         return "no_executable_evidence"
     if "valid yaml" in lowered or "no accepted files" in lowered or "empty" in lowered or "mapping" in lowered:
@@ -3126,9 +3783,13 @@ def _required_corrections_for_failure(
         corrections.append("For replace_function, copy the original function signature exactly and preserve existing keyword calls.")
     if "compile_error" in categories:
         corrections.append("Fix syntax/import errors before changing strategy; returned files must compile with python compile().")
+    if "runtime_contract_error" in categories:
+        corrections.append("Fix local function calls so every required argument is passed and no unknown keyword or extra positional argument is used.")
     if "invalid_edit_type" in categories:
         corrections.append(
-            "Every edit item must include type exactly replace_function or append_module_code; do not use empty type, modify_function, insert_code, patch, or diff."
+            "Every edit item must include a supported type: "
+            + ", ".join(sorted(AGENT2_ACCEPTED_EDIT_TYPES))
+            + "; do not use empty type, modify_function, insert_code, patch, or diff."
         )
     if "no_executable_evidence" in categories:
         corrections.append(
@@ -3138,6 +3799,8 @@ def _required_corrections_for_failure(
             corrections.append("Modify train.py or the dependency call chain so train.py imports and calls the changed feature path.")
     if "invalid_package" in categories:
         corrections.append("Return a valid YAML mapping with edits or files; do not return Markdown or commentary.")
+    if "context_too_large" in categories:
+        corrections.append("Reduce copied trial Python dependencies or split the trial before asking Agent2 to generate code.")
     for item in normalized_rejections:
         reason = str(item.get("reason") or "")
         if "missing accepted keyword:" in reason:
@@ -3229,7 +3892,7 @@ def _failed_stage_package_summaries(failure_history: list[dict[str, Any]]) -> li
 
 
 def _signature_targets_for_rejections(rejections: list[dict[str, str]], locator: dict[str, Any]) -> list[dict[str, Any]]:
-    if not any(item.get("category") == "signature_incompatible" for item in rejections):
+    if not any(item.get("category") in {"signature_incompatible", "runtime_contract_error"} for item in rejections):
         return []
     targets: list[dict[str, Any]] = []
     for file_info in locator.get("candidate_files", []) or []:
@@ -3255,9 +3918,15 @@ def _must_not_repeat_for_categories(categories: list[str]) -> list[str]:
     if "signature_incompatible" in categories:
         rules.append("Do not delete original parameters or keyword-compatible arguments.")
     if "invalid_edit_type" in categories:
-        rules.append("Do not omit edit type or return unsupported edit types such as modify_function, insert_code, patch, or diff.")
+        rules.append(
+            "Do not omit edit type or return unsupported edit types such as modify_function, insert_code, patch, or diff; use one of "
+            + ", ".join(sorted(AGENT2_ACCEPTED_EDIT_TYPES))
+            + "."
+        )
     if "no_executable_evidence" in categories:
         rules.append("Do not add metadata-only comments, unused helpers, unconsumed feature columns, or feature names only in comments.")
+    if "runtime_contract_error" in categories:
+        rules.append("Do not call local helpers without their required parameters, especially date_col/label_col/id_cols-style feature builder arguments.")
     return rules
 
 
@@ -3269,6 +3938,7 @@ def _sanitize_agent2_failure(stage_result: dict[str, Any]) -> dict[str, Any]:
         "normalized_rejections": stage_result.get("normalized_rejections", []),
         "required_corrections": stage_result.get("required_corrections", []),
         "compile_errors": stage_result.get("compile_errors", []),
+        "contract_errors": stage_result.get("contract_errors", []),
         "audit": stage_result.get("audit", {}),
         "entrypoint_import_chain": _entrypoint_import_chain_from_history([stage_result]),
         "failed_stage_package_summary": stage_result.get("failed_stage_package_summary", {}),
@@ -3317,6 +3987,47 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+        elif edit["type"] == "insert_after_line":
+            ok, reason = _insert_after_line_source(
+                path,
+                int(edit["line"]),
+                _rewrite_data_paths(edit["content"], resource_context),
+            )
+            if not ok:
+                rejected.append({"path": edit["path"], "reason": reason})
+            else:
+                modified_files.add(edit["path"])
+        elif edit["type"] == "insert_before_return":
+            ok, reason = _insert_before_return_source(
+                path,
+                edit["function"],
+                _rewrite_data_paths(edit["content"], resource_context),
+            )
+            if not ok:
+                rejected.append({"path": edit["path"], "reason": reason})
+            else:
+                modified_files.add(edit["path"])
+        elif edit["type"] == "replace_lines":
+            ok, reason = _replace_lines_source(
+                path,
+                int(edit["start_line"]),
+                int(edit["end_line"]),
+                _rewrite_data_paths(edit["content"], resource_context),
+            )
+            if not ok:
+                rejected.append({"path": edit["path"], "reason": reason})
+            else:
+                modified_files.add(edit["path"])
+        elif edit["type"] == "add_feature_column_in_function":
+            ok, reason = _add_feature_column_in_function_source(
+                path,
+                edit["function"],
+                _rewrite_data_paths(edit["content"], resource_context),
+            )
+            if not ok:
+                rejected.append({"path": edit["path"], "reason": reason})
+            else:
+                modified_files.add(edit["path"])
 
     if not modified_files:
         return _attach_agent2_failure_context({
@@ -3340,21 +4051,23 @@ def _stage_agent2_code_package(
             "failed_stage_package_summary": _agent2_package_summary(package),
         })
 
-    (staging_dir / "agent2_code_modification.yaml").write_text(
-        yaml.safe_dump({"modified_files": sorted(modified_files)}, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
-    audit = _audit_feature_application(plan, staging_dir, staging_dir / wrapper.name)
-    if not audit.get("success", False):
+    contract_errors = _validate_agent2_call_contracts(staging_dir)
+    if contract_errors:
         return _attach_agent2_failure_context({
             "success": False,
             "staging_dir": staging_dir,
             "modified_files": sorted(modified_files),
             "rejected_files": rejected,
-            "audit": audit,
-            "failure_reason": "generated code did not pass feature application audit",
+            "contract_errors": contract_errors,
+            "failure_reason": "generated code failed runtime call contract validation",
             "failed_stage_package_summary": _agent2_package_summary(package),
         })
+
+    (staging_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": sorted(modified_files)}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    audit = _audit_feature_application(plan, staging_dir, staging_dir / wrapper.name)
     return {
         "success": True,
         "staging_dir": staging_dir,
@@ -3383,6 +4096,9 @@ def _agent2_package_summary(package: dict[str, Any]) -> dict[str, Any]:
                 "path": str(item.get("path") or "") if isinstance(item, dict) else "",
                 "type": str(item.get("type") or "") if isinstance(item, dict) else "",
                 "function": str(item.get("function") or "") if isinstance(item, dict) else "",
+                "line": item.get("line") if isinstance(item, dict) else None,
+                "start_line": item.get("start_line") if isinstance(item, dict) else None,
+                "end_line": item.get("end_line") if isinstance(item, dict) else None,
                 "content_chars": len(str(item.get("content") or "")) if isinstance(item, dict) else 0,
             }
             for item in edits[:8]
@@ -3394,8 +4110,8 @@ def _validate_agent2_edits_package(
     package: dict[str, Any],
     editable_files: set[str],
     code_dir: Path,
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    edits: list[dict[str, str]] = []
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    edits: list[dict[str, Any]] = []
     rejected: list[dict[str, str]] = []
     for item in package.get("edits", []) or []:
         if not isinstance(item, dict):
@@ -3408,21 +4124,118 @@ def _validate_agent2_edits_package(
             continue
         edit_type = str(item.get("type") or "")
         content = item.get("content")
-        if edit_type not in {"replace_function", "append_module_code"}:
+        if edit_type not in AGENT2_ACCEPTED_EDIT_TYPES:
             rejected.append({"path": raw_path, "reason": f"unsupported edit type: {edit_type}"})
             continue
         if not isinstance(content, str) or not content.strip():
             rejected.append({"path": raw_path, "reason": "content is empty or not a string"})
             continue
-        edit = {"path": normalized_path, "type": edit_type, "content": content}
-        if edit_type == "replace_function":
+        edit: dict[str, Any] = {"path": normalized_path, "type": edit_type, "content": content}
+        if edit_type in {"replace_function", "insert_before_return", "add_feature_column_in_function"}:
             function_name = str(item.get("function") or "")
             if not function_name:
-                rejected.append({"path": raw_path, "reason": "replace_function requires function"})
+                rejected.append({"path": raw_path, "reason": f"{edit_type} requires function"})
                 continue
             edit["function"] = function_name
+        if edit_type == "insert_after_line":
+            line = _positive_int_field(item, "line")
+            if line is None:
+                rejected.append({"path": raw_path, "reason": "insert_after_line requires positive integer line"})
+                continue
+            edit["line"] = line
+        if edit_type == "replace_lines":
+            start_line = _positive_int_field(item, "start_line")
+            end_line = _positive_int_field(item, "end_line")
+            if start_line is None or end_line is None:
+                rejected.append({"path": raw_path, "reason": "replace_lines requires positive integer start_line and end_line"})
+                continue
+            if end_line < start_line:
+                rejected.append({"path": raw_path, "reason": "replace_lines end_line must be >= start_line"})
+                continue
+            edit["start_line"] = start_line
+            edit["end_line"] = end_line
         edits.append(edit)
     return edits, rejected
+
+
+def _positive_int_field(item: dict[str, Any], key: str) -> int | None:
+    value = item.get(key)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.isdigit() and int(value) > 0:
+        return int(value)
+    return None
+
+
+def _insert_after_line_source(path: Path, line: int, content: str) -> tuple[bool, str]:
+    source = path.read_text(encoding="utf-8", errors="ignore")
+    lines = source.splitlines()
+    if line < 1 or line > len(lines):
+        return False, f"insert_after_line line out of range: {line}"
+    insert_lines = content.strip("\n").splitlines()
+    if not insert_lines:
+        return False, "insert_after_line content is empty"
+    lines[line:line] = insert_lines
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True, ""
+
+
+def _insert_before_return_source(path: Path, function_name: str, content: str) -> tuple[bool, str]:
+    return _insert_in_function_source(path, function_name, content, mode="before_return")
+
+
+def _add_feature_column_in_function_source(path: Path, function_name: str, content: str) -> tuple[bool, str]:
+    return _insert_in_function_source(path, function_name, content, mode="before_feature_cols")
+
+
+def _insert_in_function_source(path: Path, function_name: str, content: str, *, mode: str) -> tuple[bool, str]:
+    source = path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return False, f"existing file has syntax error: {exc.msg}"
+    target = _find_function_node(tree, function_name)
+    if target is None:
+        return False, f"function not found: {function_name}"
+    lines = source.splitlines()
+    start = int(getattr(target, "lineno", 1)) - 1
+    end = int(getattr(target, "end_lineno", len(lines)))
+    insert_at = _feature_cols_assignment_line(lines, start, end) if mode == "before_feature_cols" else None
+    if insert_at is None:
+        insert_at = _first_return_line(lines, start, end)
+    if insert_at is None:
+        return False, f"function has no return/feature_cols insertion point: {function_name}"
+    indent = lines[insert_at][: len(lines[insert_at]) - len(lines[insert_at].lstrip())]
+    insert_lines = _indent_edit_content(content, indent)
+    if not insert_lines:
+        return False, f"{mode} content is empty"
+    lines[insert_at:insert_at] = insert_lines
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True, ""
+
+
+def _replace_lines_source(path: Path, start_line: int, end_line: int, content: str) -> tuple[bool, str]:
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    if start_line < 1 or end_line < start_line or end_line > len(lines):
+        return False, f"replace_lines range out of range: {start_line}-{end_line}"
+    replacement = content.strip("\n").splitlines()
+    if not replacement:
+        return False, "replace_lines content is empty"
+    lines[start_line - 1 : end_line] = replacement
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True, ""
+
+
+def _indent_edit_content(content: str, indent: str) -> list[str]:
+    raw_lines = content.strip("\n").splitlines()
+    if not raw_lines:
+        return []
+    first_nonblank = next((line for line in raw_lines if line.strip()), "")
+    if first_nonblank.startswith((" ", "\t")):
+        return raw_lines
+    return [indent + line if line.strip() else "" for line in raw_lines]
 
 
 def _replace_function_source(path: Path, function_name: str, replacement: str, code_dir: Path | None = None) -> tuple[bool, str]:
@@ -3548,6 +4361,87 @@ def _compile_code_dir(code_dir: Path) -> list[dict[str, str]]:
         except SyntaxError as exc:
             errors.append({"path": path.name, "reason": f"syntax error line {exc.lineno}: {exc.msg}"})
     return errors
+
+
+def _validate_agent2_call_contracts(code_dir: Path) -> list[dict[str, str]]:
+    errors: list[dict[str, str]] = []
+    for path in sorted(code_dir.glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        functions = {
+            node.name: node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if not functions:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            target = functions.get(node.func.id)
+            if target is None:
+                continue
+            reason = _call_contract_error_reason(target, node)
+            if reason:
+                signature = _function_signature_source(target)
+                errors.append(
+                    {
+                        "path": path.name,
+                        "line": str(getattr(node, "lineno", "")),
+                        "function": node.func.id,
+                        "signature": signature,
+                        "required_params": _required_param_names(target),
+                        "accepted_keywords": _accepted_keyword_params(target),
+                        "reason": (
+                            f"{path.name}:{getattr(node, 'lineno', '?')} call {node.func.id} {reason}; "
+                            f"callee_signature: {signature}"
+                        ),
+                    }
+                )
+    return errors
+
+
+def _function_signature_source(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    signature = f"{prefix} {node.name}({ast.unparse(node.args)})"
+    if node.returns is not None:
+        signature += f" -> {ast.unparse(node.returns)}"
+    return signature
+
+
+def _call_contract_error_reason(target: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call) -> str:
+    has_star_args = any(isinstance(arg, ast.Starred) for arg in call.args)
+    has_dynamic_kwargs = any(keyword.arg is None for keyword in call.keywords)
+    positional_params = [*target.args.posonlyargs, *target.args.args]
+    positional_names = [arg.arg for arg in positional_params]
+    accepted_keywords = set(_accepted_keyword_params(target))
+    keyword_names = [keyword.arg for keyword in call.keywords if keyword.arg]
+    positional_count = len([arg for arg in call.args if not isinstance(arg, ast.Starred)])
+
+    if not target.args.vararg and not has_star_args and positional_count > len(positional_params):
+        return f"passes too many positional arguments: expected at most {len(positional_params)}, got {positional_count}"
+
+    if not target.args.kwarg and not has_dynamic_kwargs:
+        for keyword in keyword_names:
+            if keyword not in accepted_keywords:
+                return f"passes unknown keyword argument {keyword}"
+
+    if not has_dynamic_kwargs:
+        for keyword in keyword_names:
+            if keyword in positional_names[:positional_count]:
+                return f"passes multiple values for parameter {keyword}"
+
+    if has_star_args or has_dynamic_kwargs:
+        return ""
+
+    provided = set(keyword_names)
+    provided.update(positional_names[: min(positional_count, len(positional_names))])
+    for required in _required_param_names(target):
+        if required not in provided:
+            return f"missing required parameter {required}"
+    return ""
 
 
 def _copy_staged_modified_files(staging_dir: Path, code_dir: Path, modified_files: list[str]) -> None:
@@ -3770,6 +4664,7 @@ def _write_code_modification_record(
         "entrypoint_import_chain_checked": bool(modification.get("entrypoint_import_chain_checked", False)),
         "final_train_command": modification.get("final_train_command", []),
         "copied_data_files": resource_context.get("copied_files", {}),
+        "agent2_backtest_repair": modification.get("source") == "llm_backtest_repair",
         "note": "这些文件都是 trial/code 中的训练副本；原实验代码未被覆盖。",
     }
     (code_dir / "agent2_code_modification.yaml").write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False), encoding="utf-8")

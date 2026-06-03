@@ -170,3 +170,52 @@ def test_final_report_wape_failure_uses_comparison_wape_bias_and_sample_count(tm
     assert "修改后 test Bias：0.127041" in text
     assert "Bias 方向变化：整体低估 -> 整体高估" in text
     assert "口径风险：评测样本数不一致，56074 -> 57406" in text
+
+
+def test_final_report_agent2_codegen_failure_includes_categories_and_rejections(tmp_path: Path) -> None:
+    context = build_final_report_context(
+        review_result={"decision": "rollback", "reason": "agent2 code generation failed"},
+        metric_comparison={"decision": "rollback", "primary_metric_label": "WAPE"},
+        old_metrics={"wape": 0.6217, "bias": -0.12},
+        new_metrics=None,
+        problem_context={"main_problem": "${context.should_not_leak}"},
+        experiment_plan={
+            "changes": [{"feature_name": "zero_inflation_recent_zero_count"}],
+            "editable_files": ["runs/trial_001/code/train.py", "runs/trial_001/code/util.py"],
+            "expected_effect": "减少零销量高估",
+        },
+        run_status={
+            "train_success": False,
+            "eval_success": False,
+            "train_returncode": "agent2_code_generation_failed",
+            "agent2_code_generation_success": False,
+            "agent2_code_generation_failure_reason": "generated code failed runtime call contract validation",
+            "agent2_failure_categories": ["smoke_validation_failed", "invalid_package", "runtime_contract_error"],
+            "agent2_normalized_rejections": [
+                {
+                    "path": "util.py",
+                    "category": "smoke_validation_failed",
+                    "reason": "util.py::build_features smoke failed: ModuleNotFoundError: No module named 'lightgbm'",
+                },
+                {"path": "util.py", "category": "invalid_package", "reason": "content is empty or not a string"},
+                {
+                    "path": "util.py",
+                    "category": "runtime_contract_error",
+                    "reason": "util.py:296 call infer_categorical_features missing required parameter exclude_cols",
+                },
+            ],
+            "agent2_code_modification_path": "code/agent2_code_modification.yaml",
+            "agent2_source_locator_path": "code/agent2_source_locator.yaml",
+            "agent2_modified_files": [],
+        },
+        artifacts={"agent2_code_modification": "code/agent2_code_modification.yaml"},
+    )
+    output = tmp_path / "final_report.md"
+
+    write_final_report(context, output)
+
+    text = output.read_text(encoding="utf-8")
+    assert "smoke_validation_failed、invalid_package、runtime_contract_error" in text
+    assert "infer_categorical_features missing required parameter exclude_cols" in text
+    assert "未产生有效 trial 修改" in text
+    assert "${" not in text

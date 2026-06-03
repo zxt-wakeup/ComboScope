@@ -6,6 +6,7 @@ import sys
 import yaml
 from pathlib import Path
 
+import comboscope.core.real_experiment_runner as real_runner
 from comboscope.core.real_experiment_runner import (
     _audit_feature_application,
     _train_command_validation_error,
@@ -931,6 +932,47 @@ def _rolling_sum_dependency_plan(trial_dir: Path) -> dict:
     }
 
 
+def _zero_history_flag_plan(trial_dir: Path) -> dict:
+    return {
+        **_rolling_sum_dependency_plan(trial_dir),
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "zero_history_flag",
+                "feature_type": "rolling_zero_count_flag",
+                "cli_args": [],
+                "field_sources": ["date", "actual_value", "entity_id"],
+                "audit_tokens": ["zero_history_flag"],
+                "construction": "By store/package group, count past 14 days where the target is == 0; set zero_history_flag to 1 when the count is >= 10.",
+                "code_locations": ["src/train_forecast.py", "src/util.py"],
+            }
+        ],
+    }
+
+
+def _runtime_contract_feature_plan(trial_dir: Path) -> dict:
+    return {
+        **_plan(trial_dir),
+        "editable_files": [
+            (trial_dir / "code" / "train.py").as_posix(),
+            (trial_dir / "code" / "util.py").as_posix(),
+        ],
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "runtime_contract_feature",
+                "feature_type": "numeric",
+                "cli_args": [],
+                "field_sources": ["date", "actual_value", "entity_id"],
+                "construction": "Add a generic numeric feature in build_features without changing model or split logic.",
+                "code_locations": ["src/train_forecast.py", "src/util.py"],
+            }
+        ],
+        "source_entrypoint": "src/train_forecast.py",
+        "generated_train_path": (trial_dir / "code" / "train.py").as_posix(),
+    }
+
+
 def _lifecycle_interaction_plan(trial_dir: Path) -> dict:
     return {
         **_plan(trial_dir),
@@ -1287,9 +1329,102 @@ def test_real_runner_standardizes_generic_output_contract(tmp_path: Path) -> Non
     assert record["source"] == "llm_multi_file"
     assert record["fallback_used"] is False
     assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits"]
+    raw_dir = trial_dir / "audit" / "agent2_llm_raw"
+    raw_files = sorted(raw_dir.glob("*.yaml"))
+    assert [path.name for path in raw_files] == [
+        "01_LocateCodeChangePlan_attempt1.yaml",
+        "02_GenerateCodeEdits_attempt1.yaml",
+    ]
+    raw_generate = yaml.safe_load(raw_files[1].read_text(encoding="utf-8"))
+    assert raw_generate["step"] == "GenerateCodeEdits"
+    assert "files:" in raw_generate["content"]
+    assert record["attempts"][1]["raw_output_path"].endswith("02_GenerateCodeEdits_attempt1.yaml")
     codegen_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "GenerateCodeEdits")
     assert "forecast-trial-codegen" in codegen_prompt
     assert "replace_function" in codegen_prompt
+    prompt_payload = yaml.safe_load(codegen_prompt)
+    assert prompt_payload["accepted_edit_types"][:4] == [
+        "add_feature_column_in_function",
+        "insert_before_return",
+        "insert_after_line",
+        "replace_lines",
+    ]
+    context_files = {item["path"]: item for item in prompt_payload["context_pack"]["files"]}
+    assert "def main() -> int" in context_files["train.py"]["source"]
+    assert "def recent_trend_ratio(enabled: bool) -> float" in context_files["features.py"]["source"]
+    assert context_files["train.py"]["source_chars"] == len(context_files["train.py"]["source"])
+
+
+def test_agent2_codegen_prompt_prefers_trial_changes_over_candidates(tmp_path: Path) -> None:
+    experiment = _generic_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = _plan(trial_dir)
+    plan["changes"] = [
+        {
+            "action": "add_feature",
+            "feature_name": "lower_priority_feature",
+            "feature_type": "numeric",
+            "cli_args": [],
+            "code_locations": ["src/train_forecast.py"],
+        }
+    ]
+    plan["candidate_experiments"] = [
+        {
+            "experiment_id": "exp_lower",
+            "priority": 2,
+            "feature_actions": plan["changes"],
+        },
+        {
+            "experiment_id": "exp_top",
+            "priority": 1,
+            "feature_actions": [
+                {
+                    "action": "add_feature",
+                    "feature_name": "recent_trend_ratio",
+                    "feature_type": "trend_ratio",
+                    "cli_args": [],
+                    "code_locations": ["src/train_forecast.py", "src/features.py"],
+                }
+            ],
+        },
+    ]
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+
+    generate_trial_train_wrapper(
+        plan,
+        experiment,
+        trial_dir,
+        llm_client=client,
+        execution_plan=_execution_plan(),
+    )
+
+    assert plan["changes"][0]["feature_name"] == "lower_priority_feature"
+    codegen_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "GenerateCodeEdits")
+    prompt_payload = yaml.safe_load(codegen_prompt)
+    assert prompt_payload["primary_feature_change"]["feature_name"] == "lower_priority_feature"
+
+
+def test_real_runner_fails_fast_when_agent2_full_source_context_is_too_large(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(real_runner, "AGENT2_CONTEXT_CHAR_LIMIT", 10)
+    monkeypatch.setattr(real_runner, "AGENT2_COMPACT_CONTEXT_CHAR_LIMIT", 10)
+    experiment = _generic_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    client = FakeAgent2Client(["unused"])
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _plan(trial_dir),
+        llm_client=client,
+        execution_plan=_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert "context_too_large" in status["agent2_code_generation_failure_reason"]
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert "context_too_large" in record["failure_categories"]
+    assert client.calls == []
 
 
 def test_real_runner_auto_discovers_unique_real_output_when_contract_path_is_stale(tmp_path: Path) -> None:
@@ -1453,6 +1588,9 @@ def test_real_runner_repairs_signature_incompatible_agent2_edit(tmp_path: Path) 
     assert "def recent_trend_ratio(enabled: bool) -> float" in repair_prompt
     assert "Restore missing accepted keyword parameter: enabled" in repair_prompt
     assert "forecast-trial-codegen" in repair_prompt
+    assert "Copy the original function signature exactly" in repair_prompt
+    assert "Read the callee signature" not in repair_prompt
+    assert "Add executable evidence" not in repair_prompt
 
 
 def test_real_runner_records_signature_incompatible_repair_guidance_when_unfixed(tmp_path: Path) -> None:
@@ -1483,6 +1621,341 @@ def test_real_runner_records_signature_incompatible_repair_guidance_when_unfixed
     assert "signature_incompatible" in record["failure_categories"]
     assert any("enabled" in item["reason"] for item in record["normalized_rejections"])
     assert any("original_signatures" in item for item in record["repair_guidance_history"])
+
+
+def test_real_runner_repairs_agent2_runtime_call_contract_failure(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    bad_build_features = """
+def build_features(
+    df,
+    label_col: str,
+    date_col: str,
+    id_cols,
+    lag_days,
+    rolling_windows,
+    category_maps=None,
+    return_category_maps: bool = False,
+    history_gap_days: int = 1,
+):
+    df = add_time_features(df)
+    df["runtime_contract_feature"] = 1.0
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols = []
+    if return_category_maps:
+        return df, feature_cols, cat_cols, category_maps or {}
+    return df, feature_cols, cat_cols
+"""
+    repaired_build_features = bad_build_features.replace("add_time_features(df)", "add_time_features(df, date_col)")
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": bad_build_features,
+                    }
+                ]
+            ),
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": repaired_build_features,
+                    }
+                ],
+                ["repair passes date_col into add_time_features"],
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _runtime_contract_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["agent2_code_generation_success"] is True
+    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits", "RepairCodeEdits"]
+    repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
+    assert "missing required parameter date_col" in repair_prompt
+    assert "runtime_contract_error" in repair_prompt
+    assert "Read the callee signature" in repair_prompt
+    assert "Copy the original function signature exactly" not in repair_prompt
+    assert "Add executable evidence" not in repair_prompt
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert any(item.get("category") == "runtime_contract_error" for item in record["repair_guidance_history"][0]["normalized_rejections"])
+    assert "runtime_contract_feature" in (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
+
+
+def test_real_runner_allows_agent2_feature_builder_after_static_codegen_checks(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    runtime_bad_build_features = """
+def build_features(
+    df,
+    label_col: str,
+    date_col: str,
+    id_cols,
+    lag_days,
+    rolling_windows,
+    category_maps=None,
+    return_category_maps: bool = False,
+    history_gap_days: int = 1,
+):
+    df = add_time_features(df, date_col)
+    new_cols = [c for c in df.columns if c not in set(new_cols)]
+    df["runtime_contract_feature"] = 1.0
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols = []
+    if return_category_maps:
+        return df, feature_cols, cat_cols, category_maps or {}
+    return df, feature_cols, cat_cols
+"""
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": runtime_bad_build_features,
+                    }
+                ]
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _runtime_contract_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] != "agent2_code_generation_failed"
+    assert status["failure_stage"] == "train_process"
+    assert "RepairCodeEdits" not in [call["step"] for call in client.calls]
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["code_generation_success"] is True
+    assert record["failure_categories"] == []
+    assert record["normalized_rejections"] == []
+    assert not (trial_dir / "code" / "_agent2_staging").exists()
+
+
+def test_real_runner_repairs_backtest_failure_with_full_file_package(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    runtime_bad_build_features = """
+def build_features(
+    df,
+    label_col: str,
+    date_col: str,
+    id_cols,
+    lag_days,
+    rolling_windows,
+    category_maps=None,
+    return_category_maps: bool = False,
+    history_gap_days: int = 1,
+):
+    df = add_time_features(df, date_col)
+    new_cols = [c for c in df.columns if c not in set(new_cols)]
+    df["runtime_contract_feature"] = 1.0
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols = []
+    if return_category_maps:
+        return df, feature_cols, cat_cols, category_maps or {}
+    return df, feature_cols, cat_cols
+"""
+    repaired_util = (experiment / "src" / "util.py").read_text(encoding="utf-8")
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": runtime_bad_build_features,
+                    }
+                ]
+            ),
+            _file_package({"util.py": repaired_util}, ["repair restores runtime-safe build_features"]),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _runtime_contract_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["agent2_backtest_success"] is True
+    assert status["agent2_backtest_repair_used"] is True
+    assert len(status["agent2_backtest_attempts"]) == 2
+    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits", "RepairBacktestFailure"]
+    repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairBacktestFailure")
+    assert "cannot access free variable 'new_cols'" in repair_prompt or "new_cols" in repair_prompt
+    assert "last_agent2_code_package" in repair_prompt
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["source"] == "llm_backtest_repair"
+    assert record["accepted_schema"] == "files"
+    assert record["agent2_backtest_repair"] is True
+
+
+def test_real_runner_training_can_use_original_python_packages_after_codegen(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    package_dir = experiment / ".python_packages"
+    package_dir.mkdir()
+    (package_dir / "fake_agent2_runtime_dependency.py").write_text("VALUE = 1.0\n", encoding="utf-8")
+    util_path = experiment / "src" / "util.py"
+    util_path.write_text(
+        util_path.read_text(encoding="utf-8").replace(
+            "import pandas as pd\n",
+            "import pandas as pd\nimport fake_agent2_runtime_dependency\n",
+        ),
+        encoding="utf-8",
+    )
+    trial_dir = tmp_path / "trial_001"
+    replacement = """
+def build_features(
+    df,
+    label_col: str,
+    date_col: str,
+    id_cols,
+    lag_days,
+    rolling_windows,
+    category_maps=None,
+    return_category_maps: bool = False,
+    history_gap_days: int = 1,
+):
+    df = add_time_features(df, date_col)
+    df["runtime_contract_feature"] = fake_agent2_runtime_dependency.VALUE
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols = []
+    if return_category_maps:
+        return df, feature_cols, cat_cols, category_maps or {}
+    return df, feature_cols, cat_cols
+"""
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": replacement,
+                    }
+                ]
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _runtime_contract_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["agent2_code_generation_success"] is True
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["failure_categories"] == []
+
+
+def test_real_runner_repairs_after_final_generate_attempt(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    bad_build_features = """
+def build_features(
+    df,
+    label_col: str,
+    date_col: str,
+    id_cols,
+    lag_days,
+    rolling_windows,
+    category_maps=None,
+    return_category_maps: bool = False,
+    history_gap_days: int = 1,
+):
+    df = add_time_features(df)
+    df["runtime_contract_feature"] = 1.0
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols = []
+    if return_category_maps:
+        return df, feature_cols, cat_cols, category_maps or {}
+    return df, feature_cols, cat_cols
+"""
+    repaired_build_features = bad_build_features.replace("add_time_features(df)", "add_time_features(df, date_col)")
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            "not: a valid edits package",
+            "",
+            "",
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": bad_build_features,
+                    }
+                ]
+            ),
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": repaired_build_features,
+                    }
+                ]
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _runtime_contract_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["agent2_code_generation_success"] is True
+    steps = [call["step"] for call in client.calls]
+    assert steps.count("GenerateCodeEdits") == 2
+    assert steps[-1] == "RepairCodeEdits"
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert any(
+        item.get("category") == "runtime_contract_error"
+        for history in record["repair_guidance_history"]
+        for item in history.get("normalized_rejections", [])
+    )
 
 
 def test_real_runner_turns_duplicate_rolling_default_into_cli_variation(tmp_path: Path) -> None:
@@ -1533,6 +2006,34 @@ def test_real_runner_deterministically_adds_reachable_rolling_sum_feature(tmp_pa
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
     assert audit["features"][0]["entrypoint_import_chain"]["reachable"] is True
     assert any(item["kind"] == "rolling_sum_constructed" for item in audit["features"][0]["evidence"])
+    assert not (trial_dir / "code" / "_agent2_staging").exists()
+
+
+def test_real_runner_deterministically_adds_zero_history_flag_feature(tmp_path: Path) -> None:
+    experiment = _rolling_sum_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = _zero_history_flag_plan(trial_dir)
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        plan,
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=_rolling_sum_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["feature_application_success"] is True
+    assert status["agent2_code_generation_success"] is True
+    assert status["agent2_modified_files"] == ["util.py"]
+    util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
+    assert 'zero_history_col = "zero_history_flag"' in util_text
+    assert "zero_history_window = 14" in util_text
+    assert "zero_history_threshold = 10" in util_text
+    assert "shift(safe_gap)" in util_text
+    audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
+    assert audit["features"][0]["entrypoint_import_chain"]["reachable"] is True
+    assert any(item["kind"] == "feature_column_constructed" for item in audit["features"][0]["evidence"])
     assert not (trial_dir / "code" / "_agent2_staging").exists()
 
 
@@ -1661,6 +2162,29 @@ def build_features(df, label_col, date_col):
     assert audit["success"] is True
     assert any(item["kind"] == "lifecycle_feature_constructed" for item in audit["features"][0]["evidence"])
     assert any(item["kind"] == "holiday_position_constructed" for item in audit["features"][1]["evidence"])
+
+
+def test_audit_rejects_stale_feature_evidence_when_agent2_modified_no_files(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "train.py").write_text(
+        """
+def build_features(row: dict) -> dict:
+    row["new_feature_14"] = 1
+    return row
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": [], "code_generation_success": False}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(_new_feature_plan(tmp_path / "trial_001"), code_dir, code_dir / "train.py")
+
+    assert audit["success"] is False
+    assert audit["features"][0]["applied"] is False
+    assert audit["features"][0]["stale_evidence_warning"]
 
 
 def test_real_runner_enables_existing_group_calibration_cli_template(tmp_path: Path) -> None:
@@ -1863,7 +2387,7 @@ def build_features(row: dict) -> dict:
     assert "95" in output
 
 
-def test_real_runner_audit_rejects_unused_feature_column_variable(tmp_path: Path) -> None:
+def test_real_runner_records_audit_failure_without_blocking_successful_backtest(tmp_path: Path) -> None:
     experiment = _feature_builder_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     replacement = """
@@ -1900,8 +2424,11 @@ def build_features(row: dict) -> dict:
         execution_plan=_feature_builder_execution_plan(),
     )
 
-    assert status["train_success"] is False
-    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["agent2_backtest_success"] is True
+    assert status["feature_application_success"] is False
+    assert status["feature_application_audit_success"] is False
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
     assert audit["success"] is False
     assert audit["features"][0]["evidence"] == []
@@ -1941,7 +2468,8 @@ def test_real_runner_classifies_invalid_agent2_edit_type(tmp_path: Path) -> None
     assert "invalid_edit_type" in record["failure_categories"]
     assert any(item["category"] == "invalid_edit_type" for item in record["normalized_rejections"])
     repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
-    assert "Every edit item must include type exactly replace_function or append_module_code" in repair_prompt
+    assert "Every edit item must include a supported type" in repair_prompt
+    assert "add_feature_column_in_function" in repair_prompt
     assert "modify_function" in repair_prompt
 
 
@@ -2090,7 +2618,44 @@ def build_features(row: dict) -> dict:
     assert record["final_train_command"]
 
 
-def test_real_runner_rejects_dependency_feature_unreachable_from_train_py(tmp_path: Path) -> None:
+def test_real_runner_accepts_narrow_agent2_feature_column_edit(tmp_path: Path) -> None:
+    experiment = _feature_builder_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: build_features\n",
+            _edit_package(
+                [
+                    {
+                        "path": "train.py",
+                        "type": "add_feature_column_in_function",
+                        "function": "build_features",
+                        "content": 'feature_col = "new_feature_14"\nrow[feature_col] = 1',
+                    }
+                ],
+                ["small feature-column insertion"],
+            ),
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _new_feature_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_feature_builder_execution_plan(),
+    )
+
+    assert status["train_success"] is True
+    assert status["feature_application_success"] is True
+    train_text = (trial_dir / "code" / "train.py").read_text(encoding="utf-8")
+    assert 'feature_col = "new_feature_14"' in train_text
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["accepted_schema"] == "edits"
+    assert record["modified_files"] == ["train.py"]
+
+
+def test_real_runner_records_unreachable_dependency_audit_without_blocking_successful_backtest(tmp_path: Path) -> None:
     experiment = _unreachable_dependency_feature_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     replacement = """
@@ -2127,12 +2692,19 @@ def build_features(row: dict) -> dict:
         execution_plan=_dependency_feature_execution_plan(),
     )
 
-    assert status["train_success"] is False
-    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["agent2_backtest_success"] is True
+    assert status["feature_application_success"] is False
+    assert status["feature_application_audit_success"] is False
     record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
-    assert "no_executable_evidence" in record["failure_categories"]
-    assert any("not reachable from train.py" in item["reason"] for item in record["normalized_rejections"])
+    assert record["code_generation_success"] is True
+    assert record["failure_categories"] == []
+    audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
+    assert audit["success"] is False
+    assert "not reachable from train.py" in audit["features"][0]["failure_reason"]
     assert "did not verify a reachable train.py import/call chain" in record["train_py_unchanged_reason"]
+    assert "RepairCodeEdits" not in [call["step"] for call in client.calls]
 
 
 def test_real_runner_invalid_llm_code_package_does_not_train(tmp_path: Path) -> None:

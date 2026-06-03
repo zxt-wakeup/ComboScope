@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +130,11 @@ def build_final_report_context(
             "feature_application_audit_path": run_status.get("feature_application_audit_path"),
             "agent2_code_modification_path": run_status.get("agent2_code_modification_path"),
             "agent2_modified_files": run_status.get("agent2_modified_files", []),
+            "agent2_code_generation_success": run_status.get("agent2_code_generation_success"),
+            "agent2_code_generation_failure_reason": run_status.get("agent2_code_generation_failure_reason"),
+            "agent2_failure_categories": run_status.get("agent2_failure_categories", []),
+            "agent2_normalized_rejections": run_status.get("agent2_normalized_rejections", []),
+            "agent2_source_locator_path": run_status.get("agent2_source_locator_path"),
         },
         "metric_comparison": {
             "primary_metric": _display_metric(primary_metric, experiment_plan),
@@ -158,7 +164,8 @@ def write_final_report(report_context: dict[str, Any], output_path: str | Path) 
         text = _keep_template(report_context)
     else:
         text = _rollback_template(report_context)
-    Path(output_path).write_text(_remove_forbidden_baseline_phrases(text), encoding="utf-8")
+    text = _remove_forbidden_baseline_phrases(_remove_unresolved_placeholders(text))
+    Path(output_path).write_text(text, encoding="utf-8")
 
 
 def write_final_report_context(report_context: dict[str, Any], output_path: str | Path) -> None:
@@ -272,9 +279,12 @@ def _primary_reason(
 ) -> str:
     if run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
         record = run_status.get("agent2_code_modification_path") or "code/agent2_code_modification.yaml"
+        categories = _join_or_na(run_status.get("agent2_failure_categories"))
+        failure_reason = run_status.get("agent2_code_generation_failure_reason") or "generated code did not pass pre-training validation"
+        detail = _agent2_rejection_summary(run_status.get("agent2_normalized_rejections"))
         return (
-            "Agent2 代码生成失败：没有生成通过编译和特征应用审计的 trial 代码，"
-            f"因此未进入训练，也不能评价该特征效果。修改记录：{record}。"
+            f"Agent2 代码生成失败：{failure_reason}。失败类别：{categories}。"
+            f"{detail}因此未进入训练，也不能评价该特征效果。修改记录：{record}。"
         )
     if run_status.get("feature_application_success") is False:
         audit = run_status.get("feature_application_audit_path") or "code/agent2_feature_application_audit.yaml"
@@ -315,6 +325,8 @@ def _actual_changed_files(run_status: dict[str, Any], experiment_plan: dict[str,
     files = run_status.get("agent2_modified_files") or []
     if files:
         return [_display_trial_code_file(str(item)) for item in files]
+    if run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
+        return ["未产生有效 trial 修改"]
     return list(experiment_plan.get("editable_files", []))
 
 
@@ -327,12 +339,20 @@ def _display_trial_code_file(path: str) -> str:
 
 def _failure_analysis(metric_comparison: dict[str, Any], run_status: dict[str, Any]) -> list[str]:
     if run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
-        return [
+        lines = [
             "本轮失败的直接原因是 Agent2 代码生成失败，而不是特征效果被证伪。",
-            "系统没有获得通过编译和特征应用审计的 trial 代码，因此阻断训练。",
+            f"失败类别：{_join_or_na(run_status.get('agent2_failure_categories'))}。",
+            f"生成失败原因：{run_status.get('agent2_code_generation_failure_reason') or 'n/a'}。",
+            "系统没有获得通过编译、运行时调用契约、特征应用审计和 smoke 校验的 trial 代码，因此阻断训练。",
             f"代码生成记录：{run_status.get('agent2_code_modification_path') or 'code/agent2_code_modification.yaml'}。",
             f"源码定位记录：{run_status.get('agent2_source_locator_path') or 'code/agent2_source_locator.yaml'}。",
         ]
+        for item in (run_status.get("agent2_normalized_rejections") or [])[:6]:
+            if isinstance(item, dict):
+                lines.append(
+                    f"Agent2 rejection：{item.get('category') or 'unknown'} | {item.get('path') or 'n/a'} | {item.get('reason') or 'n/a'}。"
+                )
+        return lines
     if run_status.get("feature_application_success") is False:
         return [
             "本轮失败的直接原因是特征应用审计未通过，而不是特征效果被证伪。",
@@ -401,11 +421,23 @@ def _next_actions(
     problem_context: dict[str, Any],
 ) -> list[str]:
     if run_status.get("train_returncode") == "agent2_code_generation_failed" or run_status.get("agent2_code_generation_success") is False:
-        return [
-            "先查看 agent2_code_modification.yaml 中每次 codegen attempt 的 timeout、prompt_chars 和错误。",
-            "复跑前确认 Agent2 能生成通过编译和特征应用审计的 trial 代码。",
-            "不要把本轮结果解释为特征无效；当前只是 Agent2 代码生成失败。",
+        categories = set(run_status.get("agent2_failure_categories") or [])
+        actions = [
+            "先查看 agent2_code_modification.yaml 中每次 codegen/repair attempt 的 prompt_chars、timeout 和 normalized_rejections。",
         ]
+        if "smoke_validation_failed" in categories:
+            actions.append("复跑前确认 staging smoke 使用原实验依赖路径，避免把 lightgbm 等外部依赖缺失误判为 Agent2 代码错误。")
+        if "invalid_package" in categories:
+            actions.append("强化 repair prompt 与解析校验：RepairCodeEdits 必须返回非空 YAML edits/files 包，空 content 后继续进入下一次 repair。")
+        if "runtime_contract_error" in categories:
+            actions.append("把 AST 调用契约错误中的文件、行号、函数名和 callee_signature 反馈给 Agent2，要求补齐缺失参数且保持原函数签名。")
+        actions.extend(
+            [
+                "复跑前确认 Agent2 能生成通过 compile、runtime contract、feature audit 和 smoke 的 trial 代码。",
+                "不要把本轮结果解释为特征无效；当前只是 Agent2 代码生成链路失败。",
+            ]
+        )
+        return actions
     if run_status.get("feature_application_success") is False:
         return [
             "先修复 Agent2 生成代码逻辑，让特征开关对应到真实特征构造或真实参数消费。",
@@ -660,6 +692,21 @@ def _join_or_na(values: Any) -> str:
     return str(values)
 
 
+def _agent2_rejection_summary(values: Any) -> str:
+    items = values if isinstance(values, list) else []
+    parts: list[str] = []
+    for item in items[:3]:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path") or "n/a"
+        category = item.get("category") or "unknown"
+        reason = item.get("reason") or "n/a"
+        parts.append(f"{category} {path}: {reason}")
+    if not parts:
+        return ""
+    return "关键 rejection：" + "；".join(parts) + "。"
+
+
 def _bullet_lines(values: Any, fallback: str = "暂无足够证据。") -> list[str]:
     items = values if isinstance(values, list) else []
     if not items:
@@ -707,3 +754,7 @@ def _remove_forbidden_baseline_phrases(text: str) -> str:
     for old, new in replacements.items():
         text = text.replace(old, new)
     return text
+
+
+def _remove_unresolved_placeholders(text: str) -> str:
+    return re.sub(r"\$\{[^}\n]+\}", "n/a", text)

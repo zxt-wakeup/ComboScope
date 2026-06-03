@@ -23,7 +23,7 @@ from comboscope.core.compare import compare_metrics
 from comboscope.core.experiment_plan import apply_experiment_plan, write_review
 from comboscope.core.real_experiment_runner import run_real_experiment, validate_train_command_argparse_choices
 from comboscope.core.experiment_runner import run_experiment
-from comboscope.core.reports import build_final_report_context, write_final_report_context
+from comboscope.core.reports import build_final_report_context, write_final_report, write_final_report_context
 from comboscope.core.rollback import rollback_change
 from comboscope.runtime.artifact_adapter import metrics_csv_to_json, read_csv_records, summarize_badcases, write_json
 from comboscope.runtime.artifact_contract import standardize_from_contract, write_artifact_contract
@@ -892,6 +892,9 @@ def _write_llm_final_report(
     report = _strip_code_fence(result.content).strip()
     if not report:
         raise ValueError("Agent1 WriteFinalReport returned blank Markdown")
+    if re.search(r"\$\{[^}\n]+\}", report):
+        write_final_report(final_context, final_report_path)
+        return
     final_report_path.write_text(report + "\n", encoding="utf-8")
 
 
