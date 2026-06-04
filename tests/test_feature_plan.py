@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import yaml
 import pytest
+from pydantic import ValidationError
 
 from comboscope.agents.evaluation_hypothesis_agent import (
     generate_experiment_plan,
@@ -9,7 +10,7 @@ from comboscope.agents.evaluation_hypothesis_agent import (
     generate_real_experiment_plan,
     generate_real_feature_hypothesis,
 )
-from comboscope.core.schemas import ExperimentPlan
+from comboscope.core.schemas import ExperimentChange, ExperimentPlan
 from comboscope.runtime.doubao_client import LLMCallResult
 
 
@@ -85,6 +86,35 @@ def test_feature_hypothesis_is_validated_from_llm_output() -> None:
     assert validated.changes[0].feature_name == "entity_rolling_mean"
     assert "benchmark/train.py" in validated.editable_files
     assert yaml.safe_dump(plan, sort_keys=False)
+
+
+def test_experiment_change_rejects_dirty_cli_arg_tokens() -> None:
+    with pytest.raises(ValidationError, match="single argv tokens"):
+        ExperimentChange.model_validate(
+            {
+                "action": "add_feature",
+                "feature_name": "sparsity_rolling",
+                "cli_args": ["--enable_sparsity_rolling  (optional boolean flag)"],
+            }
+        )
+
+
+def test_feature_hypothesis_repairs_dirty_cli_arg_tokens_once() -> None:
+    dirty = yaml.safe_load(_feature_hypothesis_yaml("sparsity_rolling"))
+    dirty["proposed_features"][0]["cli_args"] = ["--enable_sparsity_rolling  (optional boolean flag)"]
+    clean = yaml.safe_load(_feature_hypothesis_yaml("sparsity_rolling"))
+    clean["proposed_features"][0]["cli_args"] = ["--enable_sparsity_rolling"]
+    client = SequencedFakeLLM([yaml.safe_dump(dirty, sort_keys=False), yaml.safe_dump(clean, sort_keys=False)])
+
+    hypothesis = generate_feature_hypothesis(
+        {"main_problem": "segment_overestimate", "evidence": ["bias evidence"]},
+        "feature suggestions must be evidence-bound",
+        client,
+    )
+
+    assert hypothesis["proposed_features"][0]["cli_args"] == ["--enable_sparsity_rolling"]
+    assert [call["step"] for call in client.calls] == ["GenerateExperimentPlan", "GenerateExperimentPlan"]
+    assert "cli_args must be a list of real argv tokens only" in client.calls[1]["user_prompt"]
 
 
 def test_feature_hypothesis_unwraps_common_model_wrapper() -> None:

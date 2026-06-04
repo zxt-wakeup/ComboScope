@@ -35,6 +35,24 @@ class ExperimentChange(BaseModel):
             raise ValueError("feature_name is required")
         return value
 
+    @field_validator("cli_args")
+    @classmethod
+    def cli_args_are_argv_tokens(cls, value: list[str]) -> list[str]:
+        tokens: list[str] = []
+        seen_flag = False
+        for raw in value:
+            token = str(raw)
+            if not token or token != token.strip() or any(ch.isspace() for ch in token):
+                raise ValueError("cli_args entries must be single argv tokens without whitespace")
+            if any(ch in token for ch in "()"):
+                raise ValueError("cli_args entries must not include explanatory parentheses")
+            if token.startswith("--"):
+                seen_flag = True
+            elif not seen_flag:
+                raise ValueError("cli_args must start with a CLI flag token")
+            tokens.append(token)
+        return tokens
+
 
 class FeatureHypothesis(BaseModel):
     hypothesis_id: str = "h001"

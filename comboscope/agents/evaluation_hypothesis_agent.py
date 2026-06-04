@@ -54,7 +54,15 @@ def build_problem_context(
 
 
 def generate_feature_hypothesis(problem_context: dict[str, Any], skill_text: str, llm_client: Any) -> dict[str, Any]:
-    prompt = yaml.safe_dump({"problem_context": problem_context, "rules": skill_text}, allow_unicode=True)
+    prompt = yaml.safe_dump(
+        {
+            "problem_context": problem_context,
+            "rules": skill_text,
+            "cli_args_contract": _cli_args_contract_rules(),
+        },
+        allow_unicode=True,
+        sort_keys=False,
+    )
     return _complete_feature_hypothesis(
         llm_client,
         "Return only YAML matching FeatureHypothesis.",
@@ -93,6 +101,7 @@ def generate_real_feature_hypothesis(problem_context: dict[str, Any], skill_text
                 "If the highest-priority recommendation needs multiple coordinated code changes, keep them together in proposed_features[0] via construction, field_sources, code_locations, cli_args, and validation_metrics.",
                 "Do not split mandatory parts of the top recommendation into lower-priority proposed_features, because Agent2 will ignore lower-priority suggestions in a one-trial run.",
             ],
+            "cli_args_contract": _cli_args_contract_rules(),
             "problem_context": problem_context,
             "rules": skill_text,
         },
@@ -201,6 +210,15 @@ def write_analysis_report(path: str | Path, context: dict[str, Any], hypothesis:
     ]
     lines.extend(f"- {item}" for item in context.get("evidence", []))
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _cli_args_contract_rules() -> list[str]:
+    return [
+        "cli_args must contain only real argv tokens.",
+        "Each cli_args item must be a single token without spaces, tabs, newlines, or explanatory parentheses.",
+        "Use forms like ['--enable_sparsity_rolling'] or ['--rolling_windows', '7', '14', '30'].",
+        "Do not write natural-language descriptions in cli_args; put explanations in construction.",
+    ]
 
 
 
@@ -323,7 +341,7 @@ def _repair_feature_hypothesis_yaml(
                         "action": "add_feature or remove_feature",
                         "feature_name": "required string",
                         "feature_type": "optional string",
-                        "cli_args": ["optional CLI arguments"],
+                        "cli_args": ["optional real argv tokens only, e.g. --flag or value"],
                         "field_sources": ["optional source columns"],
                         "construction": "optional construction description",
                         "code_locations": ["optional relative Python files"],
@@ -337,6 +355,8 @@ def _repair_feature_hypothesis_yaml(
                 "The YAML top level must contain target_problem, hypothesis, evidence, and proposed_features.",
                 "Use only the evidence and context from the original prompt.",
                 "Do not invent business-specific defaults or fallback feature ideas.",
+                "cli_args must be a list of real argv tokens only: no whitespace inside a token, no parentheses, and no explanatory text.",
+                "Put any explanation for a CLI flag in construction, not in cli_args.",
             ],
             "validation_error": str(validation_error),
             "invalid_yaml_data": invalid_data,
@@ -474,4 +494,3 @@ def _source_entrypoint(problem_context: dict[str, Any]) -> str:
     if candidates:
         return str(candidates[0])
     return "train.py"
-
