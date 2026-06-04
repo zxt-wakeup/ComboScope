@@ -108,6 +108,14 @@ def run_real_experiment(
         execution_plan,
         normalizations_out=train_command_normalizations,
     )
+    train_command, logged_eval_time_normalizations = _apply_llm_logged_eval_time_overrides(
+        train_command,
+        wrapper,
+        execution_plan,
+        source_evaluation_context,
+        llm_client,
+    )
+    train_command_normalizations.extend(logged_eval_time_normalizations)
     feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
     _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
     modification_status = _code_modification_status_fields(dirs["code"])
@@ -1085,6 +1093,198 @@ def _normalize_train_command_argv(command: list[str], source_text: str) -> tuple
     tokens, shell_records = _split_cli_shell_tokens([str(item) for item in command])
     tokens, argparse_records = _normalize_argparse_tokens(tokens, source_text)
     return tokens, shell_records + argparse_records
+
+
+def _apply_llm_logged_eval_time_overrides(
+    train_command: list[str],
+    wrapper: Path,
+    execution_plan: dict[str, Any],
+    source_evaluation_context: dict[str, Any],
+    llm_client: Any | None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    log_text, log_path = _source_eval_log_text(execution_plan, source_evaluation_context)
+    if not log_text.strip():
+        return train_command, []
+    if llm_client is None:
+        return train_command, []
+    if callable(getattr(llm_client, "available", None)) and not llm_client.available():
+        return train_command, []
+
+    source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
+    result = _call_agent2_llm(
+        llm_client,
+        "你是 ComboScope 的日志评测时间判定器。只从日志中判定真实评测/回测窗口，返回 YAML。",
+        _logged_eval_time_prompt(
+            log_text=log_text,
+            log_path=log_path,
+            source_evaluation_context=source_evaluation_context,
+            train_command=train_command,
+            argparse_args=_argparse_args_index(source_text),
+        ),
+        step="DetermineLoggedEvalTime",
+        attempt_index=1,
+        stream=False,
+    )
+    parsed = _parse_logged_eval_time_response(str(result.get("content") or ""))
+    if not parsed.get("available") or str(parsed.get("confidence") or "").lower() != "high":
+        return train_command, []
+
+    updated = list(train_command)
+    normalizations: list[dict[str, Any]] = []
+    reason = str(parsed.get("reason") or "").strip()
+    overrides: list[tuple[str, str, str]] = []
+    train_eval_start = _compact_eval_date(parsed.get("train_eval_start"))
+    train_eval_end = _compact_eval_date(parsed.get("train_eval_end"))
+    test_start = _compact_eval_date(parsed.get("test_start"))
+    test_end = _compact_eval_date(parsed.get("test_end"))
+
+    if train_eval_start and train_eval_end:
+        overrides.extend(
+            [
+                ("--train_eval_start", train_eval_start, "train_eval_start"),
+                ("--train_eval_end", train_eval_end, "train_eval_end"),
+            ]
+        )
+    elif test_end:
+        overrides.append(("--train_eval_end", test_end, "test_end"))
+
+    if test_start and test_end:
+        overrides.extend(
+            [
+                ("--fixed_test_start", test_start, "test_start"),
+                ("--fixed_test_end", test_end, "test_end"),
+            ]
+        )
+
+    for raw_flag, value, value_source in overrides:
+        supported = _supported_arg_spelling(source_text, raw_flag)
+        if supported is None:
+            continue
+        updated = _replace_or_append_command_flag(updated, supported, value, source_text)
+        normalizations.append(
+            {
+                "source": "llm_logged_eval_time",
+                "flag": supported,
+                "value": value,
+                "value_source": value_source,
+                "log_path": log_path,
+                "reason": reason,
+            }
+        )
+    return updated, normalizations
+
+
+def _source_eval_log_text(execution_plan: dict[str, Any], source_evaluation_context: dict[str, Any]) -> tuple[str, str]:
+    for path in _source_eval_log_candidates(execution_plan, source_evaluation_context):
+        if not path.exists() or not path.is_file():
+            continue
+        return path.read_text(encoding="utf-8", errors="ignore"), path.as_posix()
+    return "", ""
+
+
+def _source_eval_log_candidates(execution_plan: dict[str, Any], source_evaluation_context: dict[str, Any]) -> list[Path]:
+    candidates: list[Path] = []
+    contexts = [
+        source_evaluation_context,
+        execution_plan.get("source_evaluation_context") if isinstance(execution_plan, dict) else {},
+        execution_plan,
+    ]
+    keys = (
+        "train_log_path",
+        "source_train_log_path",
+        "source_run_log_path",
+        "source_log_path",
+        "log_path",
+    )
+    for context in contexts:
+        if not isinstance(context, dict):
+            continue
+        for key in keys:
+            raw = context.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(Path(raw).expanduser())
+        raw_paths = context.get("log_paths")
+        if isinstance(raw_paths, list):
+            candidates.extend(Path(str(item)).expanduser() for item in raw_paths if str(item).strip())
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = path.as_posix()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def _logged_eval_time_prompt(
+    *,
+    log_text: str,
+    log_path: str,
+    source_evaluation_context: dict[str, Any],
+    train_command: list[str],
+    argparse_args: list[dict[str, Any]],
+) -> str:
+    payload = {
+        "task": "从训练/回测日志中判定真实评测时间，并只返回 YAML。不要根据日志时间戳、文件名日期、数据加载日期或普通业务日期作判断。",
+        "return_schema": {
+            "available": "true if a real evaluation/backtest window is explicitly identifiable",
+            "confidence": "high|medium|low",
+            "train_eval_start": "YYYYMMDD or empty",
+            "train_eval_end": "YYYYMMDD or empty",
+            "test_start": "YYYYMMDD or empty",
+            "test_end": "YYYYMMDD or empty",
+            "reason": "short evidence phrase from the log",
+        },
+        "selection_rules": [
+            "Prefer dates explicitly attached to test_window, Fixed split, train_eval_range, evaluation summary, or backtest summary.",
+            "Ignore timestamps at the start of log lines.",
+            "Ignore Loaded data times, file-name dates, ordinary data/date columns, and unrelated business dates.",
+            "Use confidence=high only when the log clearly marks the chosen dates as evaluation or backtest windows.",
+            "If ambiguous, set available=false or confidence=low.",
+        ],
+        "source_evaluation_context": source_evaluation_context,
+        "current_train_command": train_command,
+        "argparse_args": argparse_args[:80],
+        "log_path": log_path,
+        "log_text": _prompt_log_excerpt(log_text),
+    }
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+
+
+def _prompt_log_excerpt(text: str, limit: int = 20000) -> str:
+    if len(text) <= limit:
+        return text
+    half = max(limit // 2 - 40, 0)
+    return text[:half] + "\n...[log truncated]...\n" + text[-half:]
+
+
+def _parse_logged_eval_time_response(content: str) -> dict[str, Any]:
+    text = _strip_code_fence(content)
+    if not text:
+        return {}
+    try:
+        parsed = yaml.safe_load(text) or {}
+    except Exception:
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+
+
+def _compact_eval_date(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", text)
+    if match:
+        return "".join(match.groups())
+    if re.fullmatch(r"[0-9]{8}", text):
+        return text
+    return ""
 
 
 def _normalize_cli_args_for_source(source_text: str, args: list[str]) -> list[str]:

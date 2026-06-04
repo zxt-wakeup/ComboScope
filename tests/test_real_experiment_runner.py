@@ -2560,6 +2560,152 @@ def test_real_runner_auto_inherits_source_train_eval_end_arg(tmp_path: Path) -> 
     assert status["source_evaluation_context"]["test_end"] == "2026-05-11"
 
 
+def test_llm_logged_eval_time_overrides_train_eval_end_from_test_window(tmp_path: Path) -> None:
+    wrapper = tmp_path / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--output_dir")
+parser.add_argument("--train_eval_end")
+parser.add_argument("--fixed_test_start")
+parser.add_argument("--fixed_test_end")
+""",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "source.log"
+    log_path.write_text(
+        "2026-05-14 15:00:26 | INFO | Loaded data date 2026-01-29\n"
+        "2026-05-14 15:00:26 | INFO | T2 backtest summary | test_window=2026-05-05~2026-05-11\n",
+        encoding="utf-8",
+    )
+    client = FakeAgent2Client(
+        [
+            "available: true\n"
+            "confidence: high\n"
+            "train_eval_start: ''\n"
+            "train_eval_end: ''\n"
+            "test_start: '2026-05-05'\n"
+            "test_end: '2026-05-11'\n"
+            "reason: test_window in T2 backtest summary\n"
+        ]
+    )
+
+    command, normalizations = real_runner._apply_llm_logged_eval_time_overrides(
+        ["python", wrapper.as_posix(), "--output_dir", "out", "--train_eval_end", "20260430"],
+        wrapper,
+        {},
+        {"train_log_path": log_path.as_posix()},
+        client,
+    )
+
+    assert command[command.index("--train_eval_end") + 1] == "20260511"
+    assert command[command.index("--fixed_test_start") + 1] == "20260505"
+    assert command[command.index("--fixed_test_end") + 1] == "20260511"
+    assert normalizations[0]["source"] == "llm_logged_eval_time"
+    assert normalizations[0]["value_source"] == "test_end"
+    assert client.calls[0]["step"] == "DetermineLoggedEvalTime"
+
+
+def test_llm_logged_eval_time_overrides_train_eval_range(tmp_path: Path) -> None:
+    wrapper = tmp_path / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--output_dir")
+parser.add_argument("--train_eval_start")
+parser.add_argument("--train_eval_end")
+""",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "source.log"
+    log_path.write_text(
+        "2026-05-14 15:00:26 | INFO | T2 backtest summary | train_eval_range=2026-01-29~2026-05-11\n",
+        encoding="utf-8",
+    )
+    client = FakeAgent2Client(
+        [
+            "available: true\n"
+            "confidence: high\n"
+            "train_eval_start: '2026-01-29'\n"
+            "train_eval_end: '2026-05-11'\n"
+            "test_start: ''\n"
+            "test_end: ''\n"
+            "reason: train_eval_range in backtest summary\n"
+        ]
+    )
+
+    command, normalizations = real_runner._apply_llm_logged_eval_time_overrides(
+        ["python", wrapper.as_posix(), "--output_dir", "out"],
+        wrapper,
+        {},
+        {"train_log_path": log_path.as_posix()},
+        client,
+    )
+
+    assert command[command.index("--train_eval_start") + 1] == "20260129"
+    assert command[command.index("--train_eval_end") + 1] == "20260511"
+    assert [item["value_source"] for item in normalizations] == ["train_eval_start", "train_eval_end"]
+
+
+def test_llm_logged_eval_time_low_confidence_keeps_command(tmp_path: Path) -> None:
+    wrapper = tmp_path / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--output_dir")
+parser.add_argument("--train_eval_end")
+""",
+        encoding="utf-8",
+    )
+    log_path = tmp_path / "source.log"
+    log_path.write_text("test_window=2026-05-05~2026-05-11\n", encoding="utf-8")
+    client = FakeAgent2Client(
+        [
+            "available: true\n"
+            "confidence: low\n"
+            "train_eval_start: ''\n"
+            "train_eval_end: ''\n"
+            "test_start: '2026-05-05'\n"
+            "test_end: '2026-05-11'\n"
+            "reason: ambiguous\n"
+        ]
+    )
+    original = ["python", wrapper.as_posix(), "--output_dir", "out", "--train_eval_end", "20260430"]
+
+    command, normalizations = real_runner._apply_llm_logged_eval_time_overrides(
+        original,
+        wrapper,
+        {},
+        {"train_log_path": log_path.as_posix()},
+        client,
+    )
+
+    assert command == original
+    assert normalizations == []
+
+
+def test_llm_logged_eval_time_no_log_does_not_call_llm(tmp_path: Path) -> None:
+    wrapper = tmp_path / "train.py"
+    wrapper.write_text("import argparse\n", encoding="utf-8")
+    client = FakeAgent2Client(["available: true\nconfidence: high\n"])
+    original = ["python", wrapper.as_posix(), "--output_dir", "out"]
+
+    command, normalizations = real_runner._apply_llm_logged_eval_time_overrides(
+        original,
+        wrapper,
+        {},
+        {},
+        client,
+    )
+
+    assert command == original
+    assert normalizations == []
+    assert client.calls == []
+
+
 def test_real_runner_skips_training_when_source_evaluation_context_unresolved(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"

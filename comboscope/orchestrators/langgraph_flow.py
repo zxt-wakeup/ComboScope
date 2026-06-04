@@ -557,6 +557,7 @@ def _build_source_evaluation_context(
         "split_value": split_value,
         "preserved_train_args": preserved_args,
         "source_entrypoint": source_entrypoint,
+        "train_log_path": log_path.as_posix() if log_text and artifact_contract.get("train_log_path") else "",
         "evidence_priority": "explicit args/log window > standardized artifact window > artifact contract",
         "evidence_sources": evidence_sources,
     }
