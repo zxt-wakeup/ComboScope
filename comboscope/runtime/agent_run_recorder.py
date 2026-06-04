@@ -58,6 +58,9 @@ class AgentRunRecorder:
             "success": result.success,
             "summary": result.summary,
             "error": result.error,
+            "attempt_count": getattr(result, "attempt_count", 0),
+            "retry_count": getattr(result, "retry_count", 0),
+            "retry_errors": getattr(result, "retry_errors", []),
         }
         self._append_jsonl(self.llm_calls_path, record)
         self._update_token_usage(result)

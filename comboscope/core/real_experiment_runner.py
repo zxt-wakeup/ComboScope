@@ -4351,6 +4351,9 @@ def _call_agent2_llm(
         "error": getattr(result, "error", None),
         "content": content,
         "output_chars": len(content),
+        "attempt_count": getattr(result, "attempt_count", 0),
+        "retry_count": getattr(result, "retry_count", 0),
+        "retry_errors": getattr(result, "retry_errors", []),
     }
     raw_path = _write_agent2_raw_llm_output(
         raw_output_dir,
@@ -4387,6 +4390,9 @@ def _write_agent2_raw_llm_output(
         "error": call_record.get("error"),
         "prompt_chars": call_record.get("prompt_chars"),
         "output_chars": call_record.get("output_chars"),
+        "attempt_count": call_record.get("attempt_count"),
+        "retry_count": call_record.get("retry_count"),
+        "retry_errors": call_record.get("retry_errors", []),
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "content": call_record.get("content", ""),
@@ -4501,11 +4507,37 @@ def _failure_category_from_reason(reason: str) -> str:
         return "evaluation_scope_modified"
     if "context_too_large" in lowered:
         return "context_too_large"
+    if _is_llm_network_error_reason(lowered):
+        return "llm_network_error"
     if "no executable evidence" in lowered or "feature application audit" in lowered or "not reachable from train.py" in lowered:
         return "no_executable_evidence"
     if "valid yaml" in lowered or "no accepted files" in lowered or "empty" in lowered or "mapping" in lowered:
         return "invalid_package"
     return "unknown"
+
+
+def _is_llm_network_error_reason(lowered_reason: str) -> bool:
+    markers = [
+        "proxyerror",
+        "connectionerror",
+        "connecttimeout",
+        "readtimeout",
+        "timeout",
+        "connectionpool",
+        "max retries exceeded",
+        "unable to connect to proxy",
+        "remote end closed connection",
+        "remote disconnected",
+        "connection aborted",
+        "service unavailable",
+        "too many requests",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+    ]
+    return any(marker in lowered_reason for marker in markers)
 
 
 def _required_corrections_for_failure(
@@ -4542,6 +4574,8 @@ def _required_corrections_for_failure(
         corrections.append("Return a valid YAML mapping with edits or files; do not return Markdown or commentary.")
     if "context_too_large" in categories:
         corrections.append("Reduce copied trial Python dependencies or split the trial before asking Agent2 to generate code.")
+    if "llm_network_error" in categories:
+        corrections.append("Check LLM API key, provider base URL, proxy settings, and transient gateway health; then retry Agent2 code generation.")
     for item in normalized_rejections:
         reason = str(item.get("reason") or "")
         if "missing accepted keyword:" in reason:

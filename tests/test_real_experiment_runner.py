@@ -1300,6 +1300,16 @@ def test_real_runner_fails_fast_when_agent2_llm_is_unavailable(tmp_path: Path) -
     assert "Agent2 code generation failed" in (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
 
 
+def test_agent2_classifies_proxy_failure_as_llm_network_error() -> None:
+    reason = (
+        "HTTPSConnectionPool(host='api.deepseek.com', port=443): Max retries exceeded "
+        "with url: /chat/completions (Caused by ProxyError('Unable to connect to proxy', "
+        "RemoteDisconnected('Remote end closed connection without response')))"
+    )
+
+    assert real_runner._failure_category_from_reason(reason) == "llm_network_error"
+
+
 def test_real_runner_standardizes_generic_output_contract(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"

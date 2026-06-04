@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 
+import requests
+
 from comboscope.runtime.llm_client import LLMClient, create_llm_client
 
 
@@ -29,6 +31,17 @@ class FakeStreamResponse:
         yield from lines
 
 
+class FakeStatusResponse:
+    def __init__(self, status_code: int, message: str):
+        self.status_code = status_code
+        self.message = message
+
+    def raise_for_status(self) -> None:
+        error = requests.exceptions.HTTPError(self.message)
+        error.response = self
+        raise error
+
+
 def test_create_llm_client_uses_deepseek_provider_env(monkeypatch) -> None:
     calls = []
 
@@ -51,6 +64,77 @@ def test_create_llm_client_uses_deepseek_provider_env(monkeypatch) -> None:
     assert calls[0]["url"] == "https://api.deepseek.com/chat/completions"
     assert calls[0]["headers"]["Authorization"] == "Bearer deepseek-key"
     assert calls[0]["json"]["model"] == "deepseek-chat"
+
+
+def test_llm_client_retries_proxy_error_and_records_attempts(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        if len(calls) < 3:
+            raise requests.exceptions.ProxyError("proxy disconnected")
+        return FakeResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRIES", "3")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS", "0")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    client = create_llm_client(provider="deepseek")
+    result = client.complete_with_usage("system", "hello", agent="Agent2", step="GenerateCodeEdits")
+
+    assert result.success is True
+    assert result.content == "ok"
+    assert len(calls) == 3
+    assert result.attempt_count == 3
+    assert result.retry_count == 2
+    assert len(result.retry_errors) == 2
+
+
+def test_llm_client_retries_transient_http_status(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(url)
+        if len(calls) == 1:
+            return FakeStatusResponse(503, "service unavailable")
+        return FakeResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRIES", "2")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS", "0")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    result = create_llm_client(provider="deepseek").complete_with_usage("", "hello")
+
+    assert result.success is True
+    assert len(calls) == 2
+    assert result.retry_count == 1
+    assert result.retry_errors[0].startswith("HTTP 503:")
+
+
+def test_llm_client_does_not_retry_auth_error(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(url)
+        return FakeStatusResponse(401, "unauthorized")
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRIES", "3")
+    monkeypatch.setenv("COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS", "0")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    result = create_llm_client(provider="deepseek").complete_with_usage("", "hello")
+
+    assert result.success is False
+    assert len(calls) == 1
+    assert result.attempt_count == 1
+    assert result.retry_count == 0
+    assert result.retry_errors == []
 
 
 def test_create_llm_client_infers_deepseek_provider_from_model(monkeypatch) -> None:

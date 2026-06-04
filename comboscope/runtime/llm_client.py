@@ -26,6 +26,9 @@ class LLMCallResult:
     error: str | None = None
     timeout_seconds: int | float | tuple[int | float, int | float] | None = None
     streaming_used: bool = False
+    attempt_count: int = 0
+    retry_count: int = 0
+    retry_errors: list[str] = field(default_factory=list)
 
 
 class LLMClient:
@@ -79,6 +82,9 @@ class LLMClient:
                 summary=f"LLM unavailable for provider={self.provider}; ComboScope will fail fast for this LLM-led step.",
                 timeout_seconds=request_timeout,
                 streaming_used=False,
+                attempt_count=0,
+                retry_count=0,
+                retry_errors=[],
             )
             self.last_call = result
             self.call_results.append(result)
@@ -97,21 +103,36 @@ class LLMClient:
             payload["reasoning_effort"] = _env_value(self.provider, "REASONING_EFFORT") or "high"
         else:
             payload["temperature"] = self.temperature
+        retry_limit = _llm_retry_limit()
+        retry_errors: list[str] = []
+        attempt_count = 0
         try:
-            request_kwargs: dict[str, Any] = {
-                "headers": {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                "json": payload,
-                "timeout": request_timeout,
-            }
-            if stream:
-                request_kwargs["stream"] = True
-            response = requests.post(f"{self.base_url}/chat/completions", **request_kwargs)
-            response.raise_for_status()
-            if stream:
-                content, data = _content_from_stream_response(response)
-            else:
-                data = response.json()
-                content = data["choices"][0]["message"]["content"]
+            response = None
+            for attempt_index in range(1, retry_limit + 2):
+                attempt_count = attempt_index
+                try:
+                    request_kwargs: dict[str, Any] = {
+                        "headers": {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                        "json": payload,
+                        "timeout": request_timeout,
+                    }
+                    if stream:
+                        request_kwargs["stream"] = True
+                    response = requests.post(f"{self.base_url}/chat/completions", **request_kwargs)
+                    response.raise_for_status()
+                    if stream:
+                        content, data = _content_from_stream_response(response)
+                    else:
+                        data = response.json()
+                        content = data["choices"][0]["message"]["content"]
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry policy decides whether to try again.
+                    if attempt_index > retry_limit or not _should_retry_llm_exception(exc):
+                        raise
+                    retry_errors.append(_exception_summary(exc))
+                    time.sleep(_llm_retry_backoff_seconds(attempt_index))
+            else:  # pragma: no cover - loop always breaks or raises.
+                raise RuntimeError("LLM request retry loop exited without a response")
             usage, estimated = _usage_from_response(data, system_prompt, user_prompt, content)
             result = LLMCallResult(
                 content=content,
@@ -126,8 +147,13 @@ class LLMClient:
                 summary=_summarize_call(system_prompt, user_prompt, content),
                 timeout_seconds=request_timeout,
                 streaming_used=stream,
+                attempt_count=attempt_count,
+                retry_count=max(0, attempt_count - 1),
+                retry_errors=retry_errors,
             )
         except Exception as exc:  # noqa: BLE001 - callers decide whether to fail fast after recording evidence.
+            if attempt_count == 0:
+                attempt_count = 1
             result = LLMCallResult(
                 content="",
                 model=self.model,
@@ -142,6 +168,9 @@ class LLMClient:
                 error=str(exc),
                 timeout_seconds=request_timeout,
                 streaming_used=stream,
+                attempt_count=attempt_count,
+                retry_count=max(0, attempt_count - 1),
+                retry_errors=retry_errors,
             )
         self.last_call = result
         self.call_results.append(result)
@@ -219,6 +248,61 @@ def _deepseek_thinking_enabled(provider: str, model: str | None) -> bool:
         return False
     setting = (_env_value(provider, "THINKING") or "enabled").strip().lower()
     return model.lower() == "deepseek-v4-pro" and setting != "disabled"
+
+
+def _llm_retry_limit() -> int:
+    return max(0, _env_int("COMBOSCOPE_LLM_RETRIES", 3))
+
+
+def _llm_retry_backoff_seconds(attempt_index: int) -> float:
+    base = max(0.0, _env_float("COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS", 5.0))
+    max_backoff = max(0.0, _env_float("COMBOSCOPE_LLM_RETRY_MAX_BACKOFF_SECONDS", 60.0))
+    delay = base * (2 ** max(0, attempt_index - 1))
+    return min(delay, max_backoff)
+
+
+def _env_int(key: str, default: int) -> int:
+    value = os.environ.get(key)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def _env_float(key: str, default: float) -> float:
+    value = os.environ.get(key)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def _should_retry_llm_exception(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ProxyError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ),
+    ):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError):
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        return status_code in {429, 500, 502, 503, 504}
+    return False
+
+
+def _exception_summary(exc: Exception) -> str:
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    prefix = f"HTTP {status_code}: " if status_code else ""
+    return prefix + str(exc)
 
 
 def _usage_from_response(data: dict[str, Any], system_prompt: str, user_prompt: str, content: str) -> tuple[dict[str, int], bool]:

@@ -73,6 +73,16 @@ export DEEPSEEK_THINKING="enabled"
 export DEEPSEEK_REASONING_EFFORT="high"
 ```
 
+LLM 请求默认会对临时网络/代理/网关错误进行重试，避免 Agent2 代码生成因瞬时 `ProxyError` 或 `503` 直接失败。可按需调整：
+
+```bash
+export COMBOSCOPE_LLM_RETRIES=3
+export COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS=5
+export COMBOSCOPE_LLM_RETRY_MAX_BACKOFF_SECONDS=60
+```
+
+`COMBOSCOPE_LLM_RETRIES=0` 可关闭重试。重试仅覆盖连接、代理、超时和 `429/500/502/503/504`，不会重试 `401/403` 等鉴权错误。
+
 运行时可以显式切换：
 
 ```bash
