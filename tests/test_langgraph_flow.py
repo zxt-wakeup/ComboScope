@@ -333,8 +333,15 @@ def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp:
     assert "LocateCodeChangePlan" in calls_text or "GenerateCodeEdits" in calls_text or "RepairCodeEdits" in calls_text
     steps = [call["step"] for call in client.calls]
     assert steps.index("WriteForecastReport") < steps.index("BuildExecutionPlan")
+    plan_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "GenerateExperimentPlan")
+    assert "forecast-optimization-case-reference" in plan_prompt
+    assert "package-lgbm-optimization-case" in plan_prompt
+    report_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "WriteForecastReport")
+    assert "forecast-optimization-case-reference" in report_prompt
     build_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "BuildExecutionPlan")
     assert "agent1_forecast_report_excerpt" in build_prompt
+    route = yaml.safe_load((output_dir / "agent1" / "agent1_skill_route.yaml").read_text(encoding="utf-8"))
+    assert "forecast-optimization-case-reference" in route["selected_skills"]
     assert not (output_dir / "seed_baseline").exists()
 
 

@@ -1,46 +1,46 @@
-# ComboScope Program
+# ComboScope 程序规则
 
-## Objective
+## 目标
 
-Build a minimal two-agent autoresearch loop for generic forecasting experiments.
+构建一个面向通用预测实验的最小 two-agent 自动研究循环。
 
-Agent1 acts like a data scientist:
-- analyze forecast errors through the forecast skills under `skills/`
-- summarize badcase patterns
-- diagnose possible causes without claiming deterministic root cause
-- generate verifiable feature hypotheses
-- produce `experiment_plan.yaml`
+Agent1 扮演数据科学家角色：
+- 通过 `skills/` 下的 forecast skills 分析预测误差
+- 总结 badcase 模式
+- 诊断可能原因，但不声称确定性根因
+- 生成可验证的特征假设
+- 产出 `experiment_plan.yaml`
 
-Agent2 acts like an algorithm engineer:
-- read `experiment_plan.yaml`
-- apply allowed feature changes
-- run toy fixture training/evaluation or generate a trial-level `train.py` wrapper for real forecasting experiments
-- compare metrics
-- keep or rollback using deterministic rules
+Agent2 扮演算法工程师角色：
+- 读取 `experiment_plan.yaml`
+- 应用允许范围内的特征修改
+- 运行 toy fixture 的训练/评测，或为真实预测实验生成 trial 级别的 `train.py` wrapper
+- 对比指标
+- 使用确定性规则决定 keep 或 rollback
 
-## Scenario
+## 场景
 
-Support generic forecasting experiments in v0.2. The current runtime may include concrete adapters for known business repositories, but Agent1, Agent2, and `skills/` must stay business-agnostic.
+v0.2 支持通用预测实验。当前 runtime 可以包含面向已知业务仓库的具体 adapter，但 Agent1、Agent2 和 `skills/` 必须保持业务无关。
 
-For real experiments, model family and objective are discovered from code, documentation, config, or scan artifacts when possible. If they cannot be identified, use `unknown` rather than inventing values.
+对于真实实验，模型家族和目标函数应尽可能从代码、文档、配置或扫描产物中发现。如果无法识别，使用 `unknown`，不要编造值。
 
-MVP experiment direction is fixed:
-- feature add/remove or feature switch experiments
-- no model-family changes unless the user explicitly approves
-- no loss-function changes unless the user explicitly approves
-- no label, metric, or split changes
+MVP 实验方向固定为：
+- 特征新增/移除或特征开关实验
+- 除非用户明确批准，否则不修改模型家族
+- 除非用户明确批准，否则不修改 loss function
+- 不修改 label、metric 或数据切分
 
-Do not support:
-- business-specific hardcoding in skills or agents
+不支持：
+- 在 skills 或 agents 中写入业务特定 hardcoding
 - baseline comparison
 
-## Evaluation Boundary
+## 评测边界
 
-Evaluation Agent capabilities come from the local `skills/` directory.
+评测 Agent 的能力来自本地 `skills/` 目录。
 
-Do not duplicate forecast evaluation tools under `core/`.
+不要在 `core/` 下重复实现 forecast 评测工具。
 
-The following tasks must use skill scripts or skill artifacts:
+以下任务必须使用 skill scripts 或 skill artifacts：
 - artifact scanning
 - code and log analysis
 - metric calculation
@@ -48,35 +48,35 @@ The following tasks must use skill scripts or skill artifacts:
 - badcase mining
 - forecast report context
 
-## Editable Boundary
+## 可编辑边界
 
-Allowed for toy fixtures:
+toy fixtures 允许修改：
 - `benchmark/feature_config.yaml`
 - `benchmark/feature_policy.py`
-- the marked policy block in `benchmark/train.py`
+- `benchmark/train.py` 中标记出的 policy block
 - `runs/*/experiment_notes.md`
 
-Allowed for real forecasting experiments:
-- generated `runs/*/code/train.py`, copied from the real entrypoint and patched only inside the trial directory
-- copied Python dependencies from the real `src/` directory into `runs/*/code/`
-- generated input manifests under `runs/*/data/`
-- generated real outputs under `runs/*/outputs/real_outputs/`
-- generated logs under `runs/*/logs/`
-- generated standardized artifacts under `runs/*/standardized/`
+真实预测实验允许生成：
+- `runs/*/code/train.py`，从真实入口复制而来，并且只在 trial 目录内 patch
+- 从真实 `src/` 目录复制到 `runs/*/code/` 的 Python 依赖
+- `runs/*/data/` 下生成的 input manifests
+- `runs/*/outputs/real_outputs/` 下生成的真实输出
+- `runs/*/logs/` 下生成的日志
+- `runs/*/standardized/` 下生成的标准化 artifacts
 
-Forbidden:
-- real business source files under `src/`
+禁止修改：
+- `src/` 下的真实业务源码文件
 - `benchmark/evaluate.py`
 - metric definitions
 - actual data
 - data split logic
-- code outside the marked policy block in `benchmark/train.py`
+- `benchmark/train.py` 中标记出的 policy block 之外的代码
 
-## Primary Metric
+## 主指标
 
 WAPE
 
-## Secondary Metrics
+## 次要指标
 
 - Bias
 - MAE
@@ -86,22 +86,22 @@ WAPE
 - underestimation_ratio
 - overestimation_ratio
 
-## Keep / Rollback Rule
+## Keep / Rollback 规则
 
-Keep only if:
-- WAPE improves by at least `0.005`
-- `abs(Bias)` does not regress by more than `0.02`
+仅当以下条件全部满足时 keep：
+- WAPE 至少改善 `0.005`
+- `abs(Bias)` 恶化不超过 `0.02`
 - training succeeds
 - evaluation succeeds
 
-Otherwise rollback.
+否则 rollback。
 
-## Guardrails
+## 护栏
 
-- Do not perform baseline comparison.
-- Do not modify actual data.
-- Do not modify metric definitions.
-- Do not overwrite real business source code.
-- Do not claim root cause without evidence.
-- Do not run unlimited experiments.
-- Keep LangGraph state small: paths, small dicts, and status flags only.
+- 不执行 baseline comparison。
+- 不修改 actual data。
+- 不修改 metric definitions。
+- 不覆盖真实业务源码。
+- 没有证据时不声称 root cause。
+- 不运行无限数量的实验。
+- 保持 LangGraph state 足够小：只传 paths、小型 dict 和 status flags。

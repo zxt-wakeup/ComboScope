@@ -43,6 +43,12 @@ AGENT2_COMMAND_PLACEHOLDERS = {
     "{output_dir}",
 }
 
+AGENT1_PLANNING_SKILLS = [
+    "forecast-optimization-advisor",
+    "forecast-optimization-case-reference",
+]
+AGENT1_CASE_REFERENCE_PATH = "references/package-lgbm-optimization-case.md"
+
 
 class ComboScopeState(TypedDict, total=False):
     experiment_dir: str
@@ -753,6 +759,23 @@ def _enrich_problem_context_for_real_plan(problem_context: dict[str, Any], paths
         enriched.setdefault("available_code_locations", _available_code_locations(code, enriched.get("source_entrypoint")))
     return enriched
 
+
+def _agent1_planning_skill_rules(repo_root: Path) -> str:
+    manager = SkillRunner(repo_root / "skills").manager
+    sections = []
+    for skill_name in AGENT1_PLANNING_SKILLS:
+        skill = manager.load_skill(skill_name)
+        sections.append(f"# Skill: {skill.name}\n\n{skill.content.strip()}")
+    reference = manager.load_reference("forecast-optimization-case-reference", AGENT1_CASE_REFERENCE_PATH)
+    sections.append(
+        "# Reference: forecast-optimization-case-reference/package-lgbm-optimization-case\n\n"
+        "Use this reference only as transferable patterns. Do not treat case-specific business fields, "
+        "paths, model names, or windows as current experiment facts.\n\n"
+        f"{reference.strip()}"
+    )
+    return "\n\n---\n\n".join(sections)
+
+
 def generate_experiment_plan_node(state: ComboScopeState) -> ComboScopeState:
     paths = _paths(state)
     recorder = _recorder(state)
@@ -769,7 +792,7 @@ def generate_experiment_plan_node(state: ComboScopeState) -> ComboScopeState:
     ):
         trace = _trace(state)
         repo_root = Path(state.get("repo_root") or Path.cwd())
-        skill_text = SkillRunner(repo_root / "skills").manager.load_skill("forecast-optimization-advisor").content
+        skill_text = _agent1_planning_skill_rules(repo_root)
         problem_context = json.loads(paths["problem"].read_text(encoding="utf-8"))
         client = create_llm_client(provider=state.get("llm_provider"), model=state.get("model"))
         llm_call_start = len(getattr(client, "call_results", []) or [])
@@ -1055,8 +1078,16 @@ def _write_llm_forecast_report(
     client: LLMClient,
 ) -> None:
     context = json.loads(context_path.read_text(encoding="utf-8"))
-    skill_path = repo_root / "skills" / "forecast-report-writer" / "SKILL.md"
-    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.exists() else ""
+    manager = SkillRunner(repo_root / "skills").manager
+    report_skill = manager.load_skill("forecast-report-writer").content
+    case_rules = _agent1_planning_skill_rules(repo_root)
+    skill_text = "\n\n---\n\n".join(
+        [
+            f"# Skill: forecast-report-writer\n\n{report_skill.strip()}",
+            "# Agent1 optimization and case-reference rules",
+            case_rules,
+        ]
+    )
     prompt = yaml.safe_dump(
         {
             "task": "Write forecast_report.md freely in Chinese from report_context evidence, following the skill rules. Return Markdown only.",
@@ -1186,6 +1217,7 @@ def _write_agent1_skill_route(path: Path, problem_context: dict[str, Any]) -> No
             "forecast-evaluation-analyzer",
             "forecast-badcase-locator",
             "forecast-optimization-advisor",
+            "forecast-optimization-case-reference",
             "forecast-report-writer",
         ],
         "main_problem": problem_context.get("main_problem"),
@@ -1193,6 +1225,7 @@ def _write_agent1_skill_route(path: Path, problem_context: dict[str, Any]) -> No
             "LLM selects artifacts, diagnoses badcases, drafts hypotheses, and writes reports from skill evidence.",
             "Python validates schemas and computes metrics, but does not choose business-specific experiment ideas.",
             "Skill outputs are passed as artifact paths, not large DataFrames in state.",
+            "Case-reference skill is used only as transferable patterns grounded by current metrics, badcases, logs, and code evidence.",
         ],
     }
     write_yaml(path, route)
