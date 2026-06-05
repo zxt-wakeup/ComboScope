@@ -39,13 +39,13 @@ class LLMClient:
         model: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ):
         self.provider = _normalize_provider(provider)
         self.api_key = api_key or _env_value(self.provider, "API_KEY")
         self.base_url = (base_url or _env_value(self.provider, "BASE_URL") or _default_base_url(self.provider)).rstrip("/")
         self.model = _resolve_model(self.provider, model)
-        self.temperature = temperature
+        self.temperature = _llm_temperature() if temperature is None else temperature
         self.last_call: LLMCallResult | None = None
         self.call_results: list[LLMCallResult] = []
 
@@ -261,6 +261,10 @@ def _llm_retry_backoff_seconds(attempt_index: int) -> float:
     max_backoff = max(0.0, _env_float("COMBOSCOPE_LLM_RETRY_MAX_BACKOFF_SECONDS", 60.0))
     delay = base * (2 ** max(0, attempt_index - 1))
     return min(delay, max_backoff)
+
+
+def _llm_temperature() -> float:
+    return _env_float("COMBOSCOPE_LLM_TEMPERATURE", 0.2)
 
 
 def _env_int(key: str, default: int) -> int:

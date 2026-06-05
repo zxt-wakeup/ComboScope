@@ -213,6 +213,25 @@ def test_create_llm_client_can_switch_to_custom_openai_compatible_provider(monke
     assert calls[0]["json"]["model"] == "vendor-model"
 
 
+def test_create_llm_client_uses_temperature_env(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setenv("LLM_API_KEY", "generic-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "vendor-model")
+    monkeypatch.setenv("COMBOSCOPE_LLM_TEMPERATURE", "1")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    result = create_llm_client(provider="openai-compatible").complete_with_usage("", "hello")
+
+    assert result.content == "ok"
+    assert calls[0]["json"]["temperature"] == 1.0
+
+
 def test_create_llm_client_keeps_doubao_backward_compatibility(monkeypatch) -> None:
     monkeypatch.setenv("DOUBAO_API_KEY", "doubao-key")
     monkeypatch.setenv("DOUBAO_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
