@@ -4620,7 +4620,7 @@ def _agent2_codegen_prompt(
             "If editing only util.py while selected_feature_actions declares cli_args, train.py must already parse and consume those cli_args; otherwise edit train.py too.",
             "train.py is the only process entrypoint; util.py and other dependencies must be reached by local imports/calls, not executed as separate scripts.",
             "Only modify train.py for feature wiring, trial default paths, argparse/preset/default switches, or output path handling.",
-            "Do not change evaluation dates/windows, split_data, train_eval_end/defaults, valid_days/test_days, labels, metrics, output filtering, standardization, output_contract semantics, model family, loss/objective, cleaning, category maps, output writing, or logging unless the user explicitly approved it.",
+            "Do not change evaluation dates/windows, split_data, train_eval_end/defaults, valid_days/test_days, labels, metrics, output filtering, standardization, output_contract semantics, category maps, output writing, or logging unless the user explicitly approved it. Model family, loss/objective, cleaning, and training strategy may be adjusted when supported by clear evidence and documented with risks, expected gains, and rollback steps.",
             "replace_function content must preserve the original function signature, existing keyword calls, defaults, and return arity.",
             "Prefer inserting the new feature near the existing feature construction path instead of rewriting unrelated training logic.",
             "Feature column or helper names should include feature_name or a clear token derived from it so audit can find executable evidence.",
