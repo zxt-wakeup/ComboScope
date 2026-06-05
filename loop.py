@@ -170,7 +170,7 @@ def main() -> int:
     parser.add_argument("--experiment")
     parser.add_argument("--ask", required=True)
     parser.add_argument("--max-trials", type=int, default=3)
-    parser.add_argument("--model", default="doubao")
+    parser.add_argument("--model")
     parser.add_argument("--llm-provider")
     parser.add_argument("--orchestrator", choices=["langgraph", "sequential"], default="langgraph")
     parser.add_argument("--output", default="runs")

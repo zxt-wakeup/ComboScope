@@ -206,6 +206,8 @@ def _provider_from_model(model: str | None) -> str | None:
         return normalized
     if normalized.startswith("deepseek-"):
         return "deepseek"
+    if normalized.startswith("gpt-"):
+        return "openai-compatible"
     return None
 
 

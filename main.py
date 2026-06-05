@@ -16,7 +16,7 @@ def main() -> int:
     run = sub.add_parser("run")
     run.add_argument("--experiment")
     run.add_argument("--ask", required=True)
-    run.add_argument("--model", default="doubao")
+    run.add_argument("--model")
     run.add_argument("--llm-provider")
     run.add_argument("--orchestrator", choices=["langgraph", "sequential"], default="langgraph")
     run.add_argument("--output", default="runs/trial_001")
