@@ -1,61 +1,67 @@
-# ComboScope
+# ForecastOps Agent
 
-ComboScope v0.2 是面向通用预测实验的归因与实验验证 Agent。
+ForecastOps Agent v0.2 是一个面向通用预测实验的自动诊断与实验验证 Agent。它读取一个已有预测实验目录中的代码、日志、预测结果和真实值，先用本地 forecast skills 做评测与 badcase 诊断，再生成一轮可验证的特征实验计划，由 trial 级别的训练副本执行实验，最后输出指标对比、keep/rollback 决策和结论报告。
 
-当前采用 A 方案：Two-Agent Product Runtime + LangGraph Orchestrator。Codex 只负责写代码，不作为业务 runtime。
+项目目标不是绑定某个业务线、模型或数据形态，而是沉淀一套通用的预测实验研究循环：
+
+```text
+已有预测实验
+  -> 产物扫描与标准化
+  -> 指标评测、场景拆解、badcase 定位
+  -> 生成特征假设和实验计划
+  -> 复制训练入口到 trial 目录并改造副本
+  -> 运行训练与评测
+  -> 对比新旧指标并生成报告
+```
+
+## 项目结构
+
+```text
+.
+├── main.py                         # 单轮实验入口
+├── loop.py                         # 多轮 trial 循环入口
+├── program.md                      # 项目运行规则与边界
+├── comboscope/
+│   ├── agents/                     # Agent1/Agent2 的计划、决策和报告逻辑
+│   ├── core/                       # 实验计划、受控修改、训练调用、指标对比和 rollback
+│   ├── orchestrators/              # LangGraph 编排入口
+│   └── runtime/                    # skill 调用、LLM 客户端、产物归档和运行记录
+├── skills/                         # forecast 评测、诊断、报告相关 skills
+├── tests/                          # 单元测试与 fixture
+└── runs/                           # 本地运行输出目录
+```
+
+`skills/` 是评测能力的来源，负责扫描、日志/代码分析、指标计算、场景拆解、badcase 挖掘、建议和报告上下文。`core/` 只处理实验执行侧逻辑，包括 schema 校验、受控代码修改、训练评测调用、指标对比、trial wrapper 和 rollback。
 
 ## 两个 Agent
 
-Agent1 是数据科学家角色，负责读取 forecast skills 产物，形成误差分析、badcase 摘要、问题上下文、特征假设和实验计划。真实业务模式下会额外产出 `artifact_manifest.json`、`column_mapping.json`、`candidate_experiments.yaml` 和 `agent1_program.md`。
+ForecastOps Agent 的一次运行由两个角色协作完成。
 
-Agent2 是算法工程师角色，负责应用实验计划、运行训练和评测、比较新旧指标，并通过固定规则判断 keep 或 rollback。真实业务模式下，Agent2 会把真实入口复制成每轮 `runs/<trial>/code/train.py`，只在 trial 副本上注入特征开关，不覆盖真实业务 `src/` 代码。
+Agent1 负责研究和计划。它基于 skill 产物读取证据，形成误差分析、badcase 摘要、问题上下文、特征假设和实验计划。它不会在缺少证据时声称确定性根因，也不会把业务特定字段或模型写死到通用提示中。
 
-## Skills 与 Core 的边界
+Agent2 负责执行和复核。对于真实预测实验，它会先把训练入口和必要 Python 依赖复制到 `runs/<trial>/code/`，再基于副本生成本轮 `train.py` 并运行实验；原始实验源码不会被覆盖。实验结束后，Agent2 会计算新指标、对比旧指标，并按固定规则决定 keep 或 rollback。
 
-`skills/` 是评测 Agent 的事实来源。扫描、日志/代码分析、指标、场景拆解、badcase、优化建议和报告上下文都通过已有 forecast skills 的 scripts 执行。
+## 安装
 
-LangGraph 不直接理解 Skills。ComboScope 通过 `SkillsManager` 做三层胶水：
+项目要求 Python 3.11 或以上版本。
 
-- L1：扫描 `skills/*/SKILL.md` 的 name 和 description。
-- L2：仅在节点需要时加载选中 Skill 的完整 `SKILL.md`。
-- L3：通过 `SkillRunner` 调用该 Skill 下的 `scripts/*.py`，所有大产物只通过路径传递。
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
 
-`core/` 不重写评测工具，只保留实验执行侧逻辑：
+如果只运行项目，也可以安装基础依赖：
 
-- schema 校验
-- 应用实验计划
-- 修改受控策略区
-- 运行实验
-- 指标对比
-- rollback
-
-真实业务输出通过 runtime adapter 转成标准评测 artifact。当前仓库保留了一个已接入业务仓库的 adapter 作为示例；它只存在于 `runtime/` 和实验执行适配层，不应反向污染通用 skills 或 Agent prompt：
-
-- `standardized_prediction.csv`
-- `standardized_actual.csv`
-- `metrics.json`
-- `scene_metrics.csv`
-- `badcases.csv`
-
-## LangGraph 的角色
-
-LangGraph 只负责编排节点和管理轻量 state。State 中只保存路径、小型 dict 和状态标记，不保存 DataFrame、大 CSV、完整 badcase 明细或完整 prompt。
-
-真实业务模式仍走同一条主图：
-
-```text
-ForecastEvaluationSubgraph
-  -> GenerateExperimentPlan
-  -> RunExperiment
-  -> ReviewResult
-  -> WriteFinalReport
+```bash
+pip install -e .
 ```
 
 ## LLM 配置
 
-ComboScope 通过 OpenAI-compatible Chat Completions 接口调用 LLM。缺少对应 API key、base URL 或 model 时，系统自动使用 fallback plan，确保测试和 demo 可运行。
+ForecastOps Agent 通过 OpenAI-compatible Chat Completions 接口调用 LLM。配置可以写入本地 `.env`，也可以在 shell 中导出环境变量；不要把真实 API key 提交到仓库。
 
-配置不要写进代码。豆包可以继续使用旧环境变量：
+豆包示例：
 
 ```bash
 export DOUBAO_API_KEY="你的豆包 API Key"
@@ -63,7 +69,7 @@ export DOUBAO_BASE_URL="https://ark.cn-beijing.volces.com/api/v3"
 export DOUBAO_MODEL="你的 Ark endpoint id"
 ```
 
-DeepSeek 使用：
+DeepSeek 示例：
 
 ```bash
 export DEEPSEEK_API_KEY="你的 DeepSeek API Key"
@@ -73,7 +79,18 @@ export DEEPSEEK_THINKING="enabled"
 export DEEPSEEK_REASONING_EFFORT="high"
 ```
 
-LLM 请求默认会对临时网络/代理/网关错误进行重试，避免 Agent2 代码生成因瞬时 `ProxyError` 或 `503` 直接失败。可按需调整：
+通用 OpenAI-compatible provider：
+
+```bash
+export COMBOSCOPE_LLM_PROVIDER="openai-compatible"
+export LLM_API_KEY="你的 API Key"
+export LLM_BASE_URL="https://api.example.com/v1"
+export LLM_MODEL="你的模型名"
+```
+
+如果已经在 `.env` 或 shell 中设置了 `COMBOSCOPE_LLM_PROVIDER` 和 `LLM_MODEL`，运行命令可以省略 `--llm-provider` 和 `--model`，系统会按环境变量选择模型。
+
+LLM 请求默认会对临时网络、代理、超时以及 `429/500/502/503/504` 进行重试：
 
 ```bash
 export COMBOSCOPE_LLM_RETRIES=3
@@ -81,170 +98,159 @@ export COMBOSCOPE_LLM_RETRY_BACKOFF_SECONDS=5
 export COMBOSCOPE_LLM_RETRY_MAX_BACKOFF_SECONDS=60
 ```
 
-`COMBOSCOPE_LLM_RETRIES=0` 可关闭重试。重试仅覆盖连接、代理、超时和 `429/500/502/503/504`，不会重试 `401/403` 等鉴权错误。
+设置 `COMBOSCOPE_LLM_RETRIES=0` 可以关闭重试。
 
-运行时可以显式切换：
+## 单轮运行
+
+最常用入口是 `main.py run`。`--experiment` 指向已有预测实验目录，`--ask` 描述本轮目标，`--output` 指定 trial 输出目录。
 
 ```bash
 python main.py run \
-  --ask "分析预测误差并提出实验" \
-  --experiment /path/to/experiment \
+  --experiment /path/to/forecast_experiment \
+  --ask "分析预测误差，提出一个特征实验并验证效果" \
   --llm-provider deepseek \
-  --model deepseek-v4-pro
+  --model deepseek-v4-pro \
+  --orchestrator langgraph \
+  --output runs/trial_001
 ```
 
-如果 `--model` 以 `deepseek-` 开头，也会自动选择 DeepSeek provider，例如 `--model deepseek-v4-pro`。`deepseek-v4-pro` 默认开启思考模式；可用 `DEEPSEEK_THINKING=disabled` 关闭，或用 `DEEPSEEK_REASONING_EFFORT=high|max` 调整思考强度。
+如果 `--ask` 中已经包含一个存在的项目目录，也可以省略 `--experiment`：
 
-其他 OpenAI-compatible 模型可设置 `COMBOSCOPE_LLM_PROVIDER=openai-compatible`、`LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`。也可以参考 `.env.example`，在本地创建未提交的 `.env` 文件；项目启动时会自动读取 `.env`，无需手动 `source .env`。
+```bash
+python main.py run \
+  --ask "项目地址 /path/to/forecast_experiment，分析预测误差，提出一个特征实验并验证效果" \
+  --output runs/trial_001
+```
 
-## 可编辑边界
+运行完成后，终端会打印 decision、主指标、WAPE/Bias 前后对比、最终报告路径、trace 路径和 token 用量。
 
-toy fixture 允许修改：
+## 多轮运行
 
-- `benchmark/feature_config.yaml`
-- `benchmark/feature_policy.py`
-- `benchmark/train.py` 中 `COMBOSCOPE_POLICY_START` 和 `COMBOSCOPE_POLICY_END` 之间的策略区
+`loop.py` 用于连续执行多个 trial。它只负责 trial 目录管理、调用单轮 graph、汇总历史结果和选择最佳 trial，不重复实现业务节点逻辑。
 
-真实业务实验允许生成：
+```bash
+python loop.py \
+  --experiment /path/to/forecast_experiment \
+  --ask "基于当前评测结果自动尝试特征构建优化并输出最终效果" \
+  --max-trials 3 \
+  --orchestrator langgraph \
+  --output runs/
+```
 
-- `runs/<trial>/code/train.py`
-- `runs/<trial>/code/*.py` 形式的源码依赖副本
-- `runs/<trial>/data/input_manifest.json`
-- `runs/<trial>/outputs/real_outputs/*`
-- `runs/<trial>/logs/train.log`
-- `runs/<trial>/logs/eval.log`
-- `runs/<trial>/standardized/prediction.csv`
-- `runs/<trial>/standardized/actual.csv`
+多轮运行会生成：
 
-禁止修改：
+- `runs/trial_001/`、`runs/trial_002/` 等独立 trial 目录
+- `runs/run_history.csv`：每轮 decision、主指标和报告路径
+- `runs/best_trial_review.md` / `runs/best_trial_review.json`：最佳 trial 选择依据
+- `runs/final_report.md`：多轮汇总报告
 
-- 真实业务实验目录下的原始 `src/*` 或训练入口源码
-- `benchmark/evaluate.py`
-- 指标定义
-- actual 数据
-- 数据切分逻辑
-- `train.py` 策略区以外的代码
+## 运行产物
 
-## Keep / Rollback 规则
+单轮 trial 结束后，产物会按用途整理到分组目录中；`final_report.md` 和 `artifact_index.md` 会在 trial 根目录保留入口副本，方便快速查看。
 
-仅当以下条件全部满足时 keep：
+```text
+runs/trial_001/
+├── final_report.md
+├── artifact_index.md
+├── agent1/
+│   ├── artifact_contract.json
+│   ├── problem_context.json
+│   ├── badcase_diagnosis.md
+│   ├── feature_hypothesis.yaml
+│   ├── candidate_experiments.yaml
+│   ├── experiment_plan.yaml
+│   └── agent1_program.md
+├── agent2/
+│   ├── agent2_execution_plan.yaml
+│   ├── source_evaluation_context.json
+│   ├── output_contract.json
+│   ├── run_status.json
+│   ├── review_result.json
+│   ├── experiment_review.md
+│   └── code/
+│       └── train.py
+├── evaluation/
+│   ├── metrics.json
+│   ├── metric_comparison.json
+│   ├── scene_metrics.csv
+│   ├── badcases.csv
+│   └── anomaly_summary.json
+├── reports/
+│   ├── forecast_report.md
+│   ├── optimization_suggestions.md
+│   ├── report_context.json
+│   └── final_report_context.json
+├── standardized/
+│   ├── standardized_prediction.csv
+│   └── standardized_actual.csv
+├── logs/
+│   ├── train.log
+│   └── eval.log
+└── audit/
+    ├── agent_status.json
+    ├── agent_timeline.jsonl
+    ├── llm_calls.jsonl
+    ├── token_usage.json
+    └── trace.jsonl
+```
+
+`reports/forecast_report.md` 是完整评测诊断报告，包含扫描、指标、场景拆解和 badcase 证据。`final_report.md` 是实验验证结论报告，重点回答本轮实验是否有效、指标为何改善或失败、当前应该 keep 还是 rollback，以及下一轮应优先尝试什么。
+
+## 输入要求
+
+预测实验目录应尽量包含以下信息：
+
+- 预测结果 CSV 和真实值 CSV，或同一 CSV 中同时包含 prediction 与 actual 列
+- 训练入口 Python 文件
+- 可选的训练日志或评测日志
+- 可选的配置文件、文档、metrics 文件和历史输出
+
+ForecastOps Agent 会先扫描目录，再由 Agent1 基于证据选择 `prediction_path`、`actual_path`、列名、测试窗口、训练入口和可复用字段，生成 `artifact_contract.json`。如果模型家族、目标函数或业务含义无法从代码、文档或配置中识别，会标记为 `unknown`，不会编造。
+
+## 决策规则
+
+当前 keep/rollback 使用固定阈值：
 
 - WAPE 至少改善 `0.005`
 - `abs(Bias)` 恶化不超过 `0.02`
 - 训练成功
 - 评测成功
 
-否则 rollback。
+只要任一条件不满足，本轮实验就 rollback。真实预测实验会在 trial 副本中运行；rollback 表示本轮方案不进入最佳方案，不会覆盖原始业务源码。
 
-## 运行单轮
+## 安全边界
 
-```bash
-python main.py run \
-  --experiment tests/fixtures/combo_forecast_exp \
-  --ask "分析预测误差，提出一个特征实验并验证效果" \
-  --model doubao \
-  --orchestrator langgraph \
-  --output runs/trial_001
-```
+ForecastOps Agent 保持通用预测实验边界：
 
-真实业务预测实验单轮：
+- 不在 `skills/`、Agent prompt 或报告逻辑中写死具体业务线、套餐、外卖、单品或固定模型
+- 不在 `core/` 下新增评测工具，评测能力来自 `skills/`
+- 不修改 actual 数据、指标定义或数据切分逻辑
+- 不覆盖真实实验目录下的原始 `src/*` 或训练入口源码
+- 不执行无限实验，多轮数量由 `--max-trials` 控制
+- LangGraph state 只传 artifact path、小对象和状态标记，不传大 CSV、DataFrame 或完整 prompt
 
-```bash
-python main.py run \
-  --experiment /path/to/forecast_experiment \
-  --ask "项目地址 /path/to/forecast_experiment，分析预测误差，提出n个有效特征实验并验证结果" \
-  --model doubao \
-  --orchestrator langgraph \
-  --output runs/trial_001
-```
+真实预测实验允许生成的内容集中在 trial 目录：
 
-单轮所有产物写入 `--output` 指定目录。终端会打印 decision、WAPE/Bias 前后对比和关键报告路径。
-如果 `ask` 中已经包含项目目录，`main.py run` 可以不传 `--experiment`：
+- `runs/<trial>/code/train.py`
+- `runs/<trial>/code/*.py` 依赖副本
+- `runs/<trial>/data/input_manifest.json`
+- `runs/<trial>/outputs/real_outputs/*`
+- `runs/<trial>/logs/train.log`
+- `runs/<trial>/logs/eval.log`
+- `runs/<trial>/standardized/*.csv`
 
-```bash
-python main.py run \
-  --ask "项目地址 /path/to/forecast_exp，分析预测误差，提出一个特征实验并验证效果" \
-  --model doubao \
-  --orchestrator langgraph \
-  --output runs/trial_001
-```
+## 开发与测试
 
-
-## 运行多轮
+运行单元测试：
 
 ```bash
-python loop.py \
-  --experiment tests/fixtures/combo_forecast_exp \
-  --ask "基于当前评测结果自动尝试特征构建优化并输出最终效果" \
-  --max-trials 3 \
-  --model doubao \
-  --orchestrator langgraph \
-  --output runs/
+pytest
 ```
 
-`loop.py` 只负责 trial 目录管理、调用 `run_once` 和汇总 `run_history.csv`，不重复实现业务节点逻辑。
-
-真实业务多轮时，Agent1 会基于扫描证据给出 1-N 个候选实验，实际执行数量受 `--max-trials` 限制：
+运行指定测试：
 
 ```bash
-python loop.py \
-  --experiment /path/to/forecast_experiment \
-  --ask "项目地址 /path/to/forecast_experiment，分析预测误差，提出n个有效特征实验并验证结果" \
-  --max-trials 3 \
-  --model doubao \
-  --orchestrator langgraph \
-  --output runs/
+pytest tests/test_langgraph_flow.py
 ```
 
-每轮都会生成独立目录：
-
-```text
-runs/trial_001/
-  artifact_manifest.json
-  column_mapping.json
-  problem_context.json
-  feature_hypothesis.yaml
-  candidate_experiments.yaml
-  experiment_plan.yaml
-  agent1_program.md
-  code/
-    train.py
-  data/
-    input_manifest.json
-  outputs/
-    real_outputs/
-  logs/
-    train.log
-    eval.log
-  standardized/
-    prediction.csv
-    actual.csv
-  review_result.json
-  final_report_context.json
-  final_report.md
-```
-
-`final_report.md` 是“实验验证结论报告”，不是完整评测过程报告。它只回答：
-
-- 本轮新实验方案是否有效；
-- 当前最佳方案是 `baseline` 还是 `modified`；
-- 本轮改了什么、哪些指标改善或为什么失败；
-- baseline 还暴露出哪些可优化方向；
-- 下一轮应该怎么做。
-
-完整扫描、评测明细、badcase、细粒度指标和 trace 保存在 `forecast_report.md`、`badcases.csv`、`scene_metrics.csv`、`trace.jsonl` 和 `artifact_index.md` 中，不会完整展开到最终报告。
-
-## MVP 不做什么
-
-- 不在 skills 或 agent 逻辑中写死具体业务线
-- 不做多模型
-- 不做长期 memory
-- 不做人工审批节点
-- 不做并行实验
-- 不做自动上线
-- 不接数据库
-- 不做前端
-- 不让 LLM 绕过 schema 校验、文件边界和指标证据
-- 不做正式 baseline 对比结论；允许说明当前最佳方案仍然是 baseline 或切换为 modified
-- 不修改真实业务源码
-- 不主动修改模型类型或损失函数，除非用户明确批准
+`program.md` 是项目规则的权威说明；修改 Agent 行为、评测边界或运行约束时，应同步更新 `program.md` 和 README。

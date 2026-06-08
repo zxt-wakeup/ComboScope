@@ -7,6 +7,8 @@ import pytest
 import yaml
 
 import comboscope.orchestrators.langgraph_flow as langgraph_flow
+from comboscope.orchestrators.langgraph_flow import _normalize_report_markdown
+from comboscope.orchestrators.langgraph_flow import _parse_llm_yaml_mapping
 from comboscope.orchestrators.langgraph_flow import _validated_agent2_execution_plan
 from comboscope.orchestrators.langgraph_flow import run_forecast_evaluation, run_once
 from comboscope.runtime.doubao_client import LLMCallResult
@@ -17,6 +19,7 @@ class SequencedLLM:
         self.by_step = {key: list(value) if isinstance(value, list) else [value] for key, value in by_step.items()}
         self.last_call = None
         self.calls = []
+        self.call_results = []
 
     def available(self) -> bool:
         return True
@@ -32,7 +35,16 @@ class SequencedLLM:
         stream: bool = False,
         max_tokens=None,
     ) -> LLMCallResult:
-        self.calls.append({"agent": agent, "step": step, "stream": stream, "user_prompt": user_prompt})
+        self.calls.append(
+            {
+                "agent": agent,
+                "step": step,
+                "stream": stream,
+                "timeout": timeout,
+                "max_tokens": max_tokens,
+                "user_prompt": user_prompt,
+            }
+        )
         queue = self.by_step.get(step, [])
         content = queue.pop(0) if queue else ""
         self.last_call = LLMCallResult(
@@ -47,6 +59,7 @@ class SequencedLLM:
             timeout_seconds=timeout,
             streaming_used=stream,
         )
+        self.call_results.append(self.last_call)
         return self.last_call
 
 
@@ -92,6 +105,39 @@ def _diagnosis() -> str:
         },
         sort_keys=False,
     )
+
+
+def _diagnosis_with_unindented_markdown_fence() -> str:
+    return """main_problem: high_target_underestimate
+affected_scenes:
+- high_target
+- underestimate
+error_direction: underestimate
+evidence:
+- overall_bias is negative
+- badcases contain high target underestimation
+candidate_causes:
+- recent target momentum may be underrepresented
+feature_opportunities:
+- recent trend ratio
+available_fields:
+- date
+- combo_id
+- prediction
+- actual
+available_feature_functions:
+- main
+available_cli_args:
+- --output
+available_code_locations:
+- benchmark/train.py
+badcase_diagnosis_markdown:
+```
+# Badcase Diagnosis
+
+High target rows are underestimated.
+```
+"""
 
 
 def _feature_hypothesis() -> str:
@@ -163,6 +209,10 @@ def _invalid_agent2_execution_plan() -> str:
     )
 
 
+def _unparseable_agent2_execution_plan() -> str:
+    return "agent: Agent2\ntrial_id: trial_001\nsource_entrypoint: [\n"
+
+
 def _agent2_code_package() -> str:
     return yaml.safe_dump(
         {
@@ -204,6 +254,21 @@ if __name__ == "__main__":
         },
         sort_keys=False,
     )
+
+
+def test_llm_yaml_mapping_filters_invalid_control_characters() -> None:
+    parsed = _parse_llm_yaml_mapping("agent\x95: Agent2\ntrial_id: trial_001\n", agent="Agent2", step="BuildExecutionPlan")
+
+    assert parsed == {"agent": "Agent2", "trial_id": "trial_001"}
+
+
+def test_report_markdown_repairs_utf8_mojibake() -> None:
+    report = "# 预测实验评测报告\n\n## 1. 一句话结论\n- WAPE 偏高。\n"
+    garbled = report.encode("utf-8").decode("latin1")
+
+    repaired = _normalize_report_markdown(garbled, step="WriteForecastReport")
+
+    assert repaired == report
 
 
 def _fake_llm() -> SequencedLLM:
@@ -271,6 +336,9 @@ def test_forecast_evaluation_subgraph_uses_llm_artifact_contract(
     assert (output_dir / "badcase_diagnosis.md").exists()
     assert (output_dir / "metrics.json").exists()
     assert [call["step"] for call in client.calls] == ["SelectArtifacts", "DiagnoseBadcases"]
+    diagnose_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "DiagnoseBadcases")
+    assert "badcase_diagnosis_markdown: |" in diagnose_prompt
+    assert "do not wrap the response in Markdown fences" in diagnose_prompt
 
 
 def test_forecast_evaluation_repairs_invalid_artifact_contract_columns(
@@ -301,6 +369,40 @@ def test_forecast_evaluation_repairs_invalid_artifact_contract_columns(
     assert contract["prediction_column"] == "prediction"
     assert [call["step"] for call in client.calls] == ["SelectArtifacts", "SelectArtifacts", "DiagnoseBadcases"]
     assert "prediction_column must exist" in client.calls[1]["user_prompt"]
+
+
+def test_forecast_evaluation_repairs_invalid_badcase_diagnosis_yaml(
+    monkeypatch, fixture_exp: Path, tmp_path: Path, repo_root: Path
+) -> None:
+    client = SequencedLLM(
+        {
+            "SelectArtifacts": _artifact_contract(),
+            "DiagnoseBadcases": [_diagnosis_with_unindented_markdown_fence(), _diagnosis()],
+        }
+    )
+    monkeypatch.setattr(langgraph_flow, "create_llm_client", lambda provider=None, model=None: client)
+    output_dir = tmp_path / "trial_001"
+
+    run_forecast_evaluation(
+        {
+            "experiment_dir": fixture_exp.as_posix(),
+            "output_dir": output_dir.as_posix(),
+            "ask": "分析预测误差，定位 badcase 并给出建议",
+            "trial_id": "trial_001",
+            "repo_root": repo_root.as_posix(),
+            "model": "fake",
+            "errors": [],
+        }
+    )
+
+    context = json.loads((output_dir / "problem_context.json").read_text(encoding="utf-8"))
+    assert context["main_problem"] == "high_target_underestimate"
+    assert "High target rows are underestimated" in (output_dir / "badcase_diagnosis.md").read_text(encoding="utf-8")
+    diagnose_calls = [call for call in client.calls if call["step"] == "DiagnoseBadcases"]
+    assert len(diagnose_calls) == 2
+    assert "validation_error" in diagnose_calls[1]["user_prompt"]
+    assert "invalid_response" in diagnose_calls[1]["user_prompt"]
+    assert "block scalar" in diagnose_calls[1]["user_prompt"]
 
 
 def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp: Path, tmp_path: Path, repo_root: Path) -> None:
@@ -337,12 +439,45 @@ def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp:
     assert "forecast-optimization-case-reference" in plan_prompt
     assert "package-lgbm-optimization-case" in plan_prompt
     report_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "WriteForecastReport")
+    report_call = next(call for call in client.calls if call["step"] == "WriteForecastReport")
+    assert report_call["stream"] is True
+    assert report_call["timeout"] == langgraph_flow.AGENT1_REPORT_TIMEOUT
     assert "forecast-optimization-case-reference" in report_prompt
     build_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "BuildExecutionPlan")
+    build_call = next(call for call in client.calls if call["step"] == "BuildExecutionPlan")
+    assert build_call["stream"] is True
+    assert build_call["timeout"] == langgraph_flow.AGENT2_PLANNING_TIMEOUT
     assert "agent1_forecast_report_excerpt" in build_prompt
     route = yaml.safe_load((output_dir / "agent1" / "agent1_skill_route.yaml").read_text(encoding="utf-8"))
     assert "forecast-optimization-case-reference" in route["selected_skills"]
     assert not (output_dir / "seed_baseline").exists()
+
+
+def test_run_once_without_model_leaves_llm_resolution_to_env(
+    monkeypatch, fixture_exp: Path, tmp_path: Path, repo_root: Path
+) -> None:
+    client = _fake_llm()
+    requests: list[tuple[str | None, str | None]] = []
+
+    def fake_create_llm_client(provider=None, model=None):
+        requests.append((provider, model))
+        return client
+
+    monkeypatch.setattr(langgraph_flow, "create_llm_client", fake_create_llm_client)
+    output_dir = tmp_path / "trial_001"
+
+    run_once(
+        {
+            "experiment_dir": fixture_exp.as_posix(),
+            "output_dir": output_dir.as_posix(),
+            "ask": "分析预测误差，提出一个特征实验并验证效果",
+            "trial_id": "trial_001",
+            "repo_root": repo_root.as_posix(),
+        }
+    )
+
+    assert requests
+    assert all(model is None for _, model in requests)
 
 
 def test_run_once_repairs_invalid_agent2_execution_plan(
@@ -379,7 +514,54 @@ def test_run_once_repairs_invalid_agent2_execution_plan(
     assert "{data_path}" not in yaml.safe_dump(execution_plan)
     build_calls = [call for call in client.calls if call["step"] == "BuildExecutionPlan"]
     assert len(build_calls) == 2
+    assert all(call["stream"] is True for call in build_calls)
+    assert all(call["timeout"] == langgraph_flow.AGENT2_PLANNING_TIMEOUT for call in build_calls)
     assert "unsupported placeholders" in build_calls[1]["user_prompt"] or "required data file" in build_calls[1]["user_prompt"]
+
+
+def test_run_once_repairs_unparseable_agent2_execution_plan_yaml(
+    monkeypatch, fixture_exp: Path, tmp_path: Path, repo_root: Path
+) -> None:
+    client = SequencedLLM(
+        {
+            "SelectArtifacts": _artifact_contract(),
+            "DiagnoseBadcases": _diagnosis(),
+            "GenerateExperimentPlan": _feature_hypothesis(),
+            "BuildExecutionPlan": [_unparseable_agent2_execution_plan(), _agent2_execution_plan()],
+            "LocateCodeChangePlan": "change_plan:\n- path: train.py\n  function: main\n  reason: implement feature\n",
+            "GenerateCodeEdits": _agent2_code_package(),
+            "WriteForecastReport": "# 预测实验评测报告\n\n## 1. 一句话结论\n- 已完成执行计划修复。\n",
+            "WriteFinalReport": "# ComboScope 实验验证结论报告\n\n## 1. 结论\n- 已完成最终验证。\n",
+        }
+    )
+    monkeypatch.setattr(langgraph_flow, "create_llm_client", lambda provider=None, model=None: client)
+    output_dir = tmp_path / "trial_001"
+
+    run_once(
+        {
+            "experiment_dir": fixture_exp.as_posix(),
+            "output_dir": output_dir.as_posix(),
+            "ask": "分析预测误差，提出一个特征实验并验证效果",
+            "trial_id": "trial_001",
+            "repo_root": repo_root.as_posix(),
+            "model": "fake",
+        }
+    )
+
+    assert (output_dir / "agent2" / "agent2_execution_plan.yaml").exists()
+    build_calls = [call for call in client.calls if call["step"] == "BuildExecutionPlan"]
+    assert len(build_calls) == 2
+    assert "validation_error" in build_calls[1]["user_prompt"]
+    audit_calls = [
+        json.loads(line)
+        for line in (output_dir / "audit" / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        if '"BuildExecutionPlan"' in line
+    ]
+    assert audit_calls[0]["yaml_parse_status"] == "failed"
+    assert audit_calls[0]["yaml_repair_attempted"] is True
+    assert audit_calls[0]["yaml_repair_success"] is True
+    assert audit_calls[0]["yaml_failure_raw_output_path"]
+    assert Path(audit_calls[0]["yaml_failure_raw_output_path"]).exists()
 
 
 def test_agent2_execution_plan_rejects_trial_id_as_argparse_choice(tmp_path: Path) -> None:

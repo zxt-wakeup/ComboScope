@@ -74,6 +74,7 @@ ARCHIVE_GROUPS: dict[str, list[str]] = {
         "agent_status.json",
         "agent_timeline.jsonl",
         "llm_calls.jsonl",
+        "audit/llm_yaml_failures",
         "token_usage.json",
         "trace.jsonl",
         "error_report.md",

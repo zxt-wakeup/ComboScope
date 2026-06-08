@@ -32,6 +32,7 @@ from comboscope.runtime.llm_client import LLMClient, create_llm_client
 from comboscope.runtime.skill_runner import SkillRunner
 from comboscope.runtime.trace_writer import TraceWriter
 from comboscope.runtime.trial_archive import archive_trial_files
+from comboscope.runtime.yaml_utils import append_yaml_output_contract, safe_load_yaml_mapping, strip_code_fence, yaml_control_char_summary
 
 
 AGENT2_COMMAND_PLACEHOLDERS = {
@@ -42,6 +43,12 @@ AGENT2_COMMAND_PLACEHOLDERS = {
     "{real_output_dir}",
     "{output_dir}",
 }
+AGENT2_PLANNING_TIMEOUT = (30, 300)
+AGENT1_REPORT_TIMEOUT = (30, 300)
+AGENT1_REPORT_BADCASE_LIMIT = 20
+AGENT1_REPORT_SCENE_LIMIT = 30
+AGENT1_REPORT_CANDIDATE_LIMIT = 4
+AGENT1_REPORT_TEXT_LIMIT = 4000
 
 AGENT1_PLANNING_SKILLS = [
     "forecast-optimization-advisor",
@@ -286,27 +293,28 @@ def _select_artifact_contract_with_llm(
     client: LLMClient,
 ) -> dict[str, Any]:
     data_headers = _data_headers_for_llm(experiment, scan)
+    required_schema = {
+        "prediction_path": "relative or absolute CSV containing predictions",
+        "actual_path": "relative or absolute CSV containing actuals; may equal prediction_path",
+        "prediction_column": "column name to rename to prediction",
+        "actual_column": "column name to rename to actual",
+        "date_column": "optional date column",
+        "id_columns": ["optional entity key columns"],
+        "passthrough_columns": ["optional scene columns available before prediction"],
+        "split_column": "optional split column",
+        "split_value": "optional split value such as test",
+        "train_log_path": "optional train log path",
+        "source_entrypoint": "relative Python entrypoint for training",
+        "model_family": "model family if code evidence supports it, else unknown",
+        "objective": "objective if code evidence supports it, else unknown",
+        "output_contract": "short generic output contract description",
+    }
     prompt = yaml.safe_dump(
         {
             "task": "Select the artifacts and column contract for a generic forecasting experiment. Return only YAML.",
             "ask": ask,
             "experiment_dir": experiment.as_posix(),
-            "required_schema": {
-                "prediction_path": "relative or absolute CSV containing predictions",
-                "actual_path": "relative or absolute CSV containing actuals; may equal prediction_path",
-                "prediction_column": "column name to rename to prediction",
-                "actual_column": "column name to rename to actual",
-                "date_column": "optional date column",
-                "id_columns": ["optional entity key columns"],
-                "passthrough_columns": ["optional scene columns available before prediction"],
-                "split_column": "optional split column",
-                "split_value": "optional split value such as test",
-                "train_log_path": "optional train log path",
-                "source_entrypoint": "relative Python entrypoint for training",
-                "model_family": "model family if code evidence supports it, else unknown",
-                "objective": "objective if code evidence supports it, else unknown",
-                "output_contract": "short generic output contract description",
-            },
+            "required_schema": required_schema,
             "scan_result": scan,
             "code_analysis": {
                 "entrypoints": code.get("entrypoints", []),
@@ -319,12 +327,14 @@ def _select_artifact_contract_with_llm(
         allow_unicode=True,
         sort_keys=False,
     )
-    contract = _complete_llm_yaml_mapping(
+    contract = _complete_llm_yaml_mapping_with_repair(
         client,
         "You are ComboScope Agent1. Select artifacts from evidence only. Return YAML and do not invent paths.",
         prompt,
         agent="Agent1",
         step="SelectArtifacts",
+        required_schema=required_schema,
+        repair_task="Repair the artifact contract into a valid YAML mapping. Preserve selected paths, columns, and evidence-derived fields; change only YAML syntax, quoting, indentation, and block-scalar formatting.",
     )
     return _validate_or_repair_artifact_contract(
         contract,
@@ -419,6 +429,19 @@ def _generate_problem_context_with_llm(
     client: LLMClient,
     output_md: Path,
 ) -> dict[str, Any]:
+    required_schema = {
+        "main_problem": "short generic problem id",
+        "affected_scenes": ["scene labels or segments"],
+        "error_direction": "underestimate, overestimate, mixed, or unknown",
+        "evidence": ["specific metric/scene/badcase evidence strings"],
+        "candidate_causes": ["hypotheses tied to code/log/metric evidence"],
+        "feature_opportunities": ["high-level opportunities only if supported"],
+        "available_fields": ["columns from artifact contract useful to Agent2"],
+        "available_feature_functions": ["relevant functions/modules from code evidence"],
+        "available_cli_args": ["relevant CLI args from code evidence"],
+        "available_code_locations": ["relative Python files Agent2 may inspect"],
+        "badcase_diagnosis_markdown": "Markdown diagnosis as a YAML block scalar string",
+    }
     skill_evidence = {
         "metrics": metrics,
         "scene_metrics_sample": scene_metrics,
@@ -432,30 +455,27 @@ def _generate_problem_context_with_llm(
             "task": "Diagnose forecast badcases and produce the problem context for Agent1 planning. Skills are evidence only; do not invent facts.",
             "ask": ask,
             "experiment_dir": experiment.as_posix(),
-            "required_schema": {
-                "main_problem": "short generic problem id",
-                "affected_scenes": ["scene labels or segments"],
-                "error_direction": "underestimate, overestimate, mixed, or unknown",
-                "evidence": ["specific metric/scene/badcase evidence strings"],
-                "candidate_causes": ["hypotheses tied to code/log/metric evidence"],
-                "feature_opportunities": ["high-level opportunities only if supported"],
-                "available_fields": ["columns from artifact contract useful to Agent2"],
-                "available_feature_functions": ["relevant functions/modules from code evidence"],
-                "available_cli_args": ["relevant CLI args from code evidence"],
-                "available_code_locations": ["relative Python files Agent2 may inspect"],
-                "badcase_diagnosis_markdown": "free-form Markdown diagnosis written by the model",
-            },
+            "required_schema": required_schema,
+            "hard_rules": [
+                "Return one YAML mapping only; do not wrap the response in Markdown fences.",
+                "Do not emit standalone Markdown outside YAML.",
+                "The badcase_diagnosis_markdown field must be a YAML block scalar using this exact shape: badcase_diagnosis_markdown: |",
+                "Indent every line of Markdown under badcase_diagnosis_markdown by at least two spaces.",
+                "Use only evidence from skill_evidence; do not invent model family, fields, files, or root causes.",
+            ],
             "skill_evidence": skill_evidence,
         },
         allow_unicode=True,
         sort_keys=False,
     )
-    context = _complete_llm_yaml_mapping(
+    context = _complete_llm_yaml_mapping_with_repair(
         client,
         "You are ComboScope Agent1. Produce a generic forecasting badcase diagnosis and planning context from skill evidence only.",
         prompt,
         agent="Agent1",
         step="DiagnoseBadcases",
+        required_schema=required_schema,
+        repair_task="Repair the badcase diagnosis response into a valid YAML mapping. Preserve the original evidence and wording; change only YAML syntax, quoting, indentation, and Markdown block-scalar formatting.",
     )
     if not isinstance(context.get("main_problem"), str) or not context["main_problem"].strip():
         raise ValueError("badcase diagnosis missing main_problem")
@@ -697,32 +717,117 @@ def _complete_llm_yaml_mapping(
     agent: str,
     step: str,
     max_tokens: int | None = None,
+    timeout: int | float | tuple[int | float, int | float] | None = None,
+    stream: bool = False,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {"agent": agent, "step": step}
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if stream:
+        kwargs["stream"] = True
+    system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
     result = client.complete_with_usage(system_prompt, prompt, **kwargs)
     if not result.success or not result.content:
         raise RuntimeError(f"{agent} {step} LLM call failed or returned empty content")
     try:
-        parsed = yaml.safe_load(_strip_code_fence(result.content)) or {}
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"{agent} {step} did not return valid YAML") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{agent} {step} must return a YAML mapping")
+        parsed = _parse_llm_yaml_mapping(result.content, agent=agent, step=step)
+    except ValueError as exc:
+        _mark_yaml_parse_result(result, status="failed", error=str(exc), repair_attempted=False, repair_success=False)
+        raise
+    _mark_yaml_parse_result(result, status="success", repair_attempted=False, repair_success=False)
     return parsed
 
 
+def _complete_llm_yaml_mapping_with_repair(
+    client: LLMClient,
+    system_prompt: str,
+    prompt: str,
+    *,
+    agent: str,
+    step: str,
+    required_schema: dict[str, Any],
+    repair_task: str,
+    max_tokens: int | None = None,
+    timeout: int | float | tuple[int | float, int | float] | None = None,
+    stream: bool = False,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"agent": agent, "step": step}
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if stream:
+        kwargs["stream"] = True
+    system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
+    result = client.complete_with_usage(system_prompt, prompt, **kwargs)
+    if not result.success or not result.content:
+        raise RuntimeError(f"{agent} {step} LLM call failed or returned empty content")
+    try:
+        parsed = _parse_llm_yaml_mapping(result.content, agent=agent, step=step)
+        _mark_yaml_parse_result(result, status="success", repair_attempted=False, repair_success=False)
+        return parsed
+    except ValueError as first_error:
+        _mark_yaml_parse_result(result, status="failed", error=str(first_error), repair_attempted=True, repair_success=False)
+        repair_prompt = yaml.safe_dump(
+            {
+                "task": repair_task,
+                "validation_error": str(first_error),
+                "required_schema": required_schema,
+                "hard_rules": [
+                    "Return one YAML mapping only, without Markdown fences or explanations.",
+                    "Preserve the original facts, evidence, field names, and Markdown diagnosis content.",
+                    "Change only YAML syntax, quoting, indentation, and block-scalar formatting.",
+                    "If a value contains Markdown, put it in a YAML block scalar with | and indent its lines.",
+                    "Do not add business-specific assumptions or unsupported root causes.",
+                ],
+                "invalid_response": _truncate_text(result.content, 12000),
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        repaired = _complete_llm_yaml_mapping(
+            client,
+            "You are ComboScope YAML repair. Return only a valid YAML mapping that matches the requested schema.",
+            repair_prompt,
+            agent=agent,
+            step=step,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            stream=stream,
+        )
+        _mark_yaml_parse_result(result, status="failed", error=str(first_error), repair_attempted=True, repair_success=True)
+        return repaired
+
+
+def _parse_llm_yaml_mapping(content: str, *, agent: str, step: str) -> dict[str, Any]:
+    return safe_load_yaml_mapping(content, agent=agent, step=step)
+
+
+def _mark_yaml_parse_result(
+    result: Any,
+    *,
+    status: str,
+    error: str | None = None,
+    repair_attempted: bool,
+    repair_success: bool,
+) -> None:
+    setattr(result, "yaml_parse_status", status)
+    setattr(result, "yaml_parse_error", error)
+    setattr(result, "yaml_repair_attempted", bool(repair_attempted))
+    setattr(result, "yaml_repair_success", bool(repair_success))
+    setattr(result, "yaml_control_chars", yaml_control_char_summary(getattr(result, "content", "") or ""))
+
+
+def _truncate_text(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "\n...[truncated]"
+
+
 def _strip_code_fence(text: str) -> str:
-    stripped = text.strip()
-    if not stripped.startswith("```"):
-        return stripped
-    lines = stripped.splitlines()
-    if lines and lines[0].startswith("```"):
-        lines = lines[1:]
-    if lines and lines[-1].strip().startswith("```"):
-        lines = lines[:-1]
-    return "\n".join(lines).strip()
+    return strip_code_fence(text)
 
 
 def _available_feature_functions(code_analysis: dict[str, Any]) -> list[str]:
@@ -1080,7 +1185,7 @@ def _write_llm_forecast_report(
     context = json.loads(context_path.read_text(encoding="utf-8"))
     manager = SkillRunner(repo_root / "skills").manager
     report_skill = manager.load_skill("forecast-report-writer").content
-    case_rules = _agent1_planning_skill_rules(repo_root)
+    case_rules = _agent1_report_planning_rules(repo_root)
     skill_text = "\n\n---\n\n".join(
         [
             f"# Skill: forecast-report-writer\n\n{report_skill.strip()}",
@@ -1088,11 +1193,12 @@ def _write_llm_forecast_report(
             case_rules,
         ]
     )
+    prompt_context = _compact_forecast_report_prompt_context(context)
     prompt = yaml.safe_dump(
         {
             "task": "Write forecast_report.md freely in Chinese from report_context evidence, following the skill rules. Return Markdown only.",
             "skill_rules": skill_text,
-            "report_context": context,
+            "report_context": prompt_context,
         },
         allow_unicode=True,
         sort_keys=False,
@@ -1102,14 +1208,217 @@ def _write_llm_forecast_report(
         prompt,
         agent="Agent1",
         step="WriteForecastReport",
+        timeout=AGENT1_REPORT_TIMEOUT,
+        stream=True,
     )
     if not result.success or not result.content:
         raise RuntimeError("Agent1 WriteForecastReport LLM call failed or returned empty content")
     report = _strip_code_fence(result.content).strip()
+    report = _normalize_report_markdown(report, step="WriteForecastReport")
     if not report:
         raise ValueError("Agent1 WriteForecastReport returned blank Markdown")
     report_path.write_text(report + "\n", encoding="utf-8")
     suggestions_path.write_text(report + "\n", encoding="utf-8")
+
+
+def _agent1_report_planning_rules(repo_root: Path) -> str:
+    manager = SkillRunner(repo_root / "skills").manager
+    sections = []
+    for skill_name in AGENT1_PLANNING_SKILLS:
+        skill = manager.load_skill(skill_name)
+        sections.append(f"# Skill: {skill.name}\n\n{_compact_text(skill.content.strip(), 1600)}")
+    reference = manager.load_reference("forecast-optimization-case-reference", AGENT1_CASE_REFERENCE_PATH)
+    sections.append(
+        "# Reference: forecast-optimization-case-reference/package-lgbm-optimization-case\n\n"
+        "Use this reference only as transferable patterns. Do not treat case-specific business fields, "
+        "paths, model names, or windows as current experiment facts.\n\n"
+        f"{_compact_text(reference.strip(), 1000)}"
+    )
+    return "\n\n---\n\n".join(sections)
+
+
+def _compact_forecast_report_prompt_context(context: dict[str, Any]) -> dict[str, Any]:
+    compact = json.loads(json.dumps(context, ensure_ascii=False))
+    if isinstance(compact.get("badcases"), list):
+        compact["badcases"] = [_compact_badcase_record_for_report(record) for record in compact["badcases"]]
+    _limit_list_field(compact, "badcases", AGENT1_REPORT_BADCASE_LIMIT)
+    _limit_list_field(compact, "scene_metrics", AGENT1_REPORT_SCENE_LIMIT)
+    if "badcase_diagnosis_md" in compact:
+        compact["badcase_diagnosis_md"] = _compact_text(str(compact["badcase_diagnosis_md"]), AGENT1_REPORT_TEXT_LIMIT)
+    if isinstance(compact.get("experiment_plan"), dict):
+        compact["experiment_plan"] = _compact_experiment_plan_for_report(compact["experiment_plan"])
+    if isinstance(compact.get("feature_hypothesis"), dict):
+        compact["feature_hypothesis"] = _compact_feature_hypothesis_for_report(compact["feature_hypothesis"])
+    return compact
+
+
+def _compact_experiment_plan_for_report(plan: dict[str, Any]) -> dict[str, Any]:
+    keep_keys = [
+        "trial_id",
+        "target_problem",
+        "scenario",
+        "model_family",
+        "objective",
+        "source_entrypoint",
+        "generated_train_path",
+        "output_contract",
+        "evaluation_metric",
+        "editable_files",
+        "expected_effect",
+        "risk",
+    ]
+    compact = {key: plan[key] for key in keep_keys if key in plan}
+    if isinstance(plan.get("hypothesis"), dict):
+        compact["hypothesis"] = _compact_feature_hypothesis_for_report(plan["hypothesis"])
+    if isinstance(plan.get("changes"), list):
+        compact["changes"] = [_compact_feature_action_for_report(action) for action in plan["changes"]]
+    if isinstance(plan.get("candidate_experiments"), list):
+        candidates = plan["candidate_experiments"]
+        compact["candidate_experiments"] = [
+            _compact_candidate_experiment_for_report(candidate)
+            for candidate in candidates[:AGENT1_REPORT_CANDIDATE_LIMIT]
+        ]
+        if len(candidates) > AGENT1_REPORT_CANDIDATE_LIMIT:
+            compact["candidate_experiments_truncated"] = {
+                "original_count": len(candidates),
+                "kept_count": AGENT1_REPORT_CANDIDATE_LIMIT,
+            }
+    return compact
+
+
+def _compact_feature_hypothesis_for_report(hypothesis: dict[str, Any]) -> dict[str, Any]:
+    compact = {
+        key: hypothesis[key]
+        for key in ["description", "main_problem", "target_problem", "expected_effect", "risk"]
+        if key in hypothesis
+    }
+    if isinstance(hypothesis.get("evidence"), list):
+        compact["evidence"] = hypothesis["evidence"][:8]
+        if len(hypothesis["evidence"]) > 8:
+            compact["evidence_truncated"] = {"original_count": len(hypothesis["evidence"]), "kept_count": 8}
+    return compact
+
+
+def _compact_candidate_experiment_for_report(candidate: dict[str, Any]) -> dict[str, Any]:
+    compact = {
+        key: candidate[key]
+        for key in ["experiment_id", "title", "priority", "expected_effect", "risk", "evidence"]
+        if key in candidate
+    }
+    if isinstance(compact.get("evidence"), list):
+        compact["evidence"] = compact["evidence"][:4]
+    if isinstance(candidate.get("feature_actions"), list):
+        compact["feature_actions"] = [
+            _compact_feature_action_for_report(action)
+            for action in candidate["feature_actions"][:3]
+        ]
+        if len(candidate["feature_actions"]) > 3:
+            compact["feature_actions_truncated"] = {
+                "original_count": len(candidate["feature_actions"]),
+                "kept_count": 3,
+            }
+    return compact
+
+
+def _compact_feature_action_for_report(action: dict[str, Any]) -> dict[str, Any]:
+    compact = {
+        key: action[key]
+        for key in [
+            "action",
+            "feature_name",
+            "feature_type",
+            "group_by",
+            "window",
+            "cli_flag",
+            "cli_args",
+            "enabled",
+            "field_sources",
+            "code_locations",
+            "validation_metrics",
+            "expected_effect",
+            "risk",
+        ]
+        if key in action
+    }
+    if "construction" in action:
+        compact["construction"] = _compact_text(str(action["construction"]), 800)
+    if isinstance(action.get("evidence"), list):
+        compact["evidence"] = action["evidence"][:4]
+    return compact
+
+
+def _compact_badcase_record_for_report(record: Any) -> Any:
+    if not isinstance(record, dict):
+        return record
+    compact = {}
+    for key, value in record.items():
+        normalized = str(key).lower()
+        if (
+            normalized in {"ds", "date", "actual", "prediction", "abs_error", "ape", "rank", "badcase_type", "scene"}
+            or any(marker in normalized for marker in ["id", "code", "name", "actual", "pred", "error", "ape", "scene", "target", "rank"])
+        ):
+            compact[key] = _compact_value_for_report(value)
+    if compact:
+        return compact
+    return {key: _compact_value_for_report(value) for key, value in list(record.items())[:12]}
+
+
+def _compact_value_for_report(value: Any) -> Any:
+    if isinstance(value, str):
+        return _compact_text(value, 500)
+    return value
+
+
+def _limit_list_field(context: dict[str, Any], key: str, limit: int) -> None:
+    value = context.get(key)
+    if not isinstance(value, list) or len(value) <= limit:
+        return
+    context[key] = value[:limit]
+    context[f"{key}_truncated"] = {"original_count": len(value), "kept_count": limit}
+
+
+def _compact_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return f"{text[:limit].rstrip()}\n\n[truncated {omitted} chars]"
+
+
+def _normalize_report_markdown(report: str, *, step: str) -> str:
+    if not report:
+        return report
+    repaired = _repair_utf8_mojibake(report)
+    if _looks_like_mojibake(repaired):
+        raise ValueError(f"Agent1 {step} returned garbled Markdown; likely UTF-8 mojibake")
+    return repaired
+
+
+def _repair_utf8_mojibake(text: str) -> str:
+    if not _looks_like_mojibake(text):
+        return text
+    try:
+        candidate = text.encode("latin1").decode("utf-8")
+    except UnicodeError:
+        return text
+    if _mojibake_score(candidate) < _mojibake_score(text) and _cjk_count(candidate) >= _cjk_count(text):
+        return candidate
+    return text
+
+
+def _looks_like_mojibake(text: str) -> bool:
+    c1_controls = sum(1 for char in text if 0x80 <= ord(char) <= 0x9F)
+    return c1_controls >= 2 or _mojibake_score(text) >= 20
+
+
+def _mojibake_score(text: str) -> int:
+    markers = ("Ã", "Â", "â", "ã", "ä", "å", "æ", "ç", "è", "é", "ï", "�")
+    marker_count = sum(text.count(marker) for marker in markers)
+    c1_controls = sum(1 for char in text if 0x80 <= ord(char) <= 0x9F)
+    return marker_count + c1_controls
+
+
+def _cjk_count(text: str) -> int:
+    return sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
 
 
 def _write_llm_final_report(
@@ -1244,50 +1553,51 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
     experiment = Path(state["experiment_dir"])
     paths = _paths(state)
     evidence = _agent2_execution_evidence(state, experiment)
+    required_schema = {
+        "agent": "Agent2",
+        "trial_id": plan.get("trial_id", state.get("trial_id")),
+        "source_entrypoint": "relative Python source entrypoint to copy into trial code/train.py",
+        "python_dependencies": ["relative Python dependency files to copy into trial code/"],
+        "required_data_files": [
+            {
+                "path": "relative or absolute input data file",
+                "cli_arg": "optional CLI flag that should receive the trial copy path",
+            }
+        ],
+        "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
+        "output_contract": {
+            "prediction_path": "relative to trial dir or real_output_dir after training",
+            "actual_path": "relative to trial dir or real_output_dir after training",
+            "prediction_column": "column name",
+            "actual_column": "column name",
+            "date_column": "optional date column",
+            "id_columns": ["optional key columns"],
+            "passthrough_columns": ["optional scene columns"],
+            "split_column": "optional split column",
+            "split_value": "optional split value",
+        },
+        "source_evaluation_context": {
+            "test_start": "source baseline test start date",
+            "test_end": "source baseline test end date",
+            "sample_count": "source baseline standardized prediction row count",
+            "date_column": "date column to preserve",
+            "split_column": "split column to preserve",
+            "split_value": "split value to preserve",
+            "preserved_train_args": {"--train_eval_end": "source runtime value, if supported"},
+        },
+        "guardrails": [
+            "copy files only into runs/<trial>/code or runs/<trial>/data",
+            "do not modify original experiment source files",
+            "do not change metric definitions, labels, or data split",
+        ],
+    }
     prompt = yaml.safe_dump(
         {
             "task": "Build the concrete execution plan for this generic forecasting trial. Return only YAML.",
             "ask": state.get("ask", ""),
             "experiment_dir": experiment.as_posix(),
             "original_command": state.get("original_command", ""),
-            "required_schema": {
-                "agent": "Agent2",
-                "trial_id": plan.get("trial_id", state.get("trial_id")),
-                "source_entrypoint": "relative Python source entrypoint to copy into trial code/train.py",
-                "python_dependencies": ["relative Python dependency files to copy into trial code/"],
-                "required_data_files": [
-                    {
-                        "path": "relative or absolute input data file",
-                        "cli_arg": "optional CLI flag that should receive the trial copy path",
-                    }
-                ],
-                "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
-                "output_contract": {
-                    "prediction_path": "relative to trial dir or real_output_dir after training",
-                    "actual_path": "relative to trial dir or real_output_dir after training",
-                    "prediction_column": "column name",
-                    "actual_column": "column name",
-                    "date_column": "optional date column",
-                    "id_columns": ["optional key columns"],
-                    "passthrough_columns": ["optional scene columns"],
-                    "split_column": "optional split column",
-                    "split_value": "optional split value",
-                },
-                "source_evaluation_context": {
-                    "test_start": "source baseline test start date",
-                    "test_end": "source baseline test end date",
-                    "sample_count": "source baseline standardized prediction row count",
-                    "date_column": "date column to preserve",
-                    "split_column": "split column to preserve",
-                    "split_value": "split value to preserve",
-                    "preserved_train_args": {"--train_eval_end": "source runtime value, if supported"},
-                },
-                "guardrails": [
-                    "copy files only into runs/<trial>/code or runs/<trial>/data",
-                    "do not modify original experiment source files",
-                    "do not change metric definitions, labels, or data split",
-                ],
-            },
+            "required_schema": required_schema,
             "hard_rules": [
                 "Use source_entrypoint and python_dependencies only from existing Python files.",
                 "Use required_data_files only from existing data/config files listed in evidence, or [] if none are needed.",
@@ -1314,12 +1624,16 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
         allow_unicode=True,
         sort_keys=False,
     )
-    parsed = _complete_llm_yaml_mapping(
+    parsed = _complete_llm_yaml_mapping_with_repair(
         client,
         "You are ComboScope Agent2. Return a complete YAML execution plan from evidence only.",
         prompt,
         agent="Agent2",
         step="BuildExecutionPlan",
+        required_schema=required_schema,
+        repair_task="Repair the Agent2 execution plan into a valid YAML mapping. Preserve all facts, paths, commands, metrics, evaluation windows, and field names; change only YAML syntax, quoting, indentation, and block-scalar formatting.",
+        timeout=AGENT2_PLANNING_TIMEOUT,
+        stream=True,
     )
     return _validate_or_repair_agent2_execution_plan(
         parsed,
@@ -1416,6 +1730,8 @@ def _validate_or_repair_agent2_execution_plan(
             repair_prompt,
             agent="Agent2",
             step="BuildExecutionPlan",
+            timeout=AGENT2_PLANNING_TIMEOUT,
+            stream=True,
         )
         return _validated_agent2_execution_plan(repaired, experiment, plan, state)
 
@@ -1603,7 +1919,7 @@ def run_once(request: dict[str, Any]) -> dict[str, Any]:
         "ask": request["ask"],
         "trial_id": request.get("trial_id", output_dir.name),
         "repo_root": Path(request.get("repo_root") or Path.cwd()).resolve().as_posix(),
-        "model": request.get("model", "doubao"),
+        "model": request.get("model"),
         "llm_provider": request.get("llm_provider"),
         "original_command": request.get("original_command", ""),
         "errors": [],

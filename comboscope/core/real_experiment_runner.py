@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from comboscope.runtime.artifact_contract import standardize_from_contract, write_artifact_contract
+from comboscope.runtime.yaml_utils import append_yaml_output_contract, clean_llm_yaml_text, safe_load_yaml_mapping, strip_code_fence
 
 
 AGENT2_CODEGEN_TIMEOUT = (30, 900)
@@ -24,6 +25,9 @@ AGENT2_REPAIR_MAX_ATTEMPTS = 2
 AGENT2_BACKTEST_REPAIR_MAX_ATTEMPTS = 2
 AGENT2_CONTEXT_CHAR_LIMIT = 200_000
 AGENT2_COMPACT_CONTEXT_CHAR_LIMIT = 200_000
+AGENT2_PROMPT_TOKEN_LIMIT = 64_000
+AGENT2_SOURCE_SLICE_CONTEXT_LINES = 50
+AGENT2_MAX_SOURCE_SLICES = 6
 AGENT2_ACCEPTED_EDIT_TYPES = {
     "append_module_code",
     "replace_function",
@@ -555,6 +559,84 @@ def _clean_backtest_outputs(dirs: dict[str, Path]) -> None:
             path.unlink()
 
 
+def _deterministic_existing_feature_train_command_repair(
+    *,
+    code_dir: Path,
+    wrapper: Path,
+    plan: dict[str, Any],
+    resource_context: dict[str, Any],
+    train_command: list[str],
+    validation_error: str,
+) -> dict[str, Any] | None:
+    if "unsupported argument" not in validation_error:
+        return None
+    resolution = _existing_feature_resolution(code_dir, wrapper, plan)
+    if not resolution or resolution.get("feature_resolution") != "existing_always_on_feature":
+        return None
+    repaired = _remove_feature_cli_args_from_command(train_command, _feature_cli_args(plan))
+    if repaired == train_command:
+        return None
+    command_error = _train_command_validation_error(repaired, wrapper, resource_context)
+    if command_error:
+        return {
+            "source": "deterministic_train_command_repair",
+            "notes": [command_error],
+            "accepted_schema": "train_command",
+            "code_generation_success": False,
+            "code_generation_failure_reason": command_error,
+            "failure_categories": ["train_command_contract_error"],
+            "normalized_rejections": [{"path": "train_command", "reason": command_error, "category": "train_command_contract_error"}],
+            "repaired_train_command": repaired,
+            "feature_resolution": resolution.get("feature_resolution"),
+            "command_contract_status": "invalid",
+        }
+    return {
+        "source": "deterministic_train_command_repair",
+        "notes": [
+            "Removed unsupported feature CLI args because the requested feature already has reachable executable evidence in copied code."
+        ],
+        "accepted_schema": "train_command",
+        "code_generation_success": True,
+        "code_generation_failure_reason": "",
+        "repaired_train_command": repaired,
+        "train_py_changed_reason": "",
+        "train_py_unchanged_reason": resolution.get("train_py_unchanged_reason", ""),
+        "entrypoint_import_chain_checked": True,
+        "feature_resolution": resolution.get("feature_resolution"),
+        "command_contract_status": "repaired",
+    }
+
+
+def _remove_feature_cli_args_from_command(command: list[str], feature_args: list[str]) -> list[str]:
+    removable_flags = {
+        flag
+        for raw in feature_args
+        for flag in _flag_variants(str(raw).split("=", 1)[0])
+        if str(raw).startswith("--")
+    }
+    if not removable_flags:
+        return list(command)
+    feature_tokens = [str(item) for item in feature_args]
+    repaired: list[str] = []
+    index = 0
+    while index < len(command):
+        item = str(command[index])
+        if item.startswith("--"):
+            flag, _inline = _split_inline_flag_value(item)
+            if flag in removable_flags:
+                index += 1
+                while index < len(command) and not str(command[index]).startswith("--"):
+                    candidate = str(command[index])
+                    if candidate in feature_tokens or not repaired:
+                        index += 1
+                        continue
+                    break
+                continue
+        repaired.append(item)
+        index += 1
+    return repaired
+
+
 def _repair_trial_code_after_train_command_failure(
     *,
     code_dir: Path,
@@ -590,6 +672,16 @@ def _repair_trial_code_after_train_command_failure(
         "train_command_contract_error_before_repair": validation_error,
         "repaired_train_command": [],
     }
+    deterministic = _deterministic_existing_feature_train_command_repair(
+        code_dir=code_dir,
+        wrapper=wrapper,
+        plan=plan,
+        resource_context=resource_context,
+        train_command=train_command,
+        validation_error=validation_error,
+    )
+    if deterministic is not None:
+        return {**base_record, **deterministic}
     if llm_client is None:
         return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is required for train_command repair"}
     if callable(getattr(llm_client, "available", None)) and not llm_client.available():
@@ -676,7 +768,19 @@ def _repair_trial_code_after_train_command_failure(
         _cleanup_staging_dir(stage_result["staging_dir"])
         modified_files = sorted(stage_result["modified_files"])
         rejected_files = stage_result.get("rejected_files", [])
-    elif not repaired_train_command:
+    elif repaired_train_command:
+        command_error = _train_command_validation_error(repaired_train_command, wrapper, resource_context)
+        if command_error:
+            return {
+                **base_record,
+                "attempts": [result_info],
+                "notes": _package_notes(package) or [command_error],
+                "code_generation_failure_reason": command_error,
+                "failure_categories": ["train_command_contract_error"],
+                "normalized_rejections": [{"path": "train_command", "reason": command_error, "category": "train_command_contract_error"}],
+                "repaired_train_command": repaired_train_command,
+            }
+    else:
         return {
             **base_record,
             "attempts": [result_info],
@@ -703,6 +807,7 @@ def _repair_trial_code_after_train_command_failure(
         "code_generation_success": True,
         "code_generation_failure_reason": "",
         "repaired_train_command": repaired_train_command,
+        "command_contract_status": "repaired",
         **_agent2_train_py_reason_fields(package, modified_files),
     }
 
@@ -721,7 +826,7 @@ def _agent2_train_command_repair_prompt(
     payload = {
         "task": "修复 copied trial code 与 train_command 的 argparse 契约。可以修改 trial/code 文件，也可以返回修正后的 train_command；如新增 CLI 参数，必须同步保证 train.py 解析并消费该参数。",
         "preferred_yaml_schema": {
-            "files": [{"path": "train.py", "content": "<完整修复后的 copied train.py 或其它目标文件源码>"}],
+            "edits": [{"path": "train.py", "type": "replace_function", "function": "main", "content": "<replacement function only>"}],
             "train_command": ["{python}", "{train_py}", "--output_dir", "{real_output_dir}"],
             "change_summary": "what train.py/command contract was fixed",
             "expected_training_path": "why repaired train_command now matches argparse and reaches selected features",
@@ -730,11 +835,8 @@ def _agent2_train_command_repair_prompt(
             "entrypoint_import_chain_checked": True,
             "notes": ["short rationale"],
         },
-        "legacy_yaml_schema_still_allowed": {
-            "edits": [
-                {"path": "train.py", "type": "replace_function", "function": "parse_args", "content": "def parse_args(...):\n    ..."}
-            ]
-        },
+        "accepted_edit_types": _agent2_edit_types_for_prompt(),
+        "forbidden_default_schema": "files",
         "hard_rules": [
             "Only modify copied files under trial code/; path must be basename.",
             "Preserve train.py as the single process entrypoint.",
@@ -758,7 +860,7 @@ def _agent2_train_command_repair_prompt(
         },
         "context_pack": context_pack,
     }
-    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    return _budgeted_agent2_yaml_prompt(payload)
 
 
 def _package_train_command(package: dict[str, Any]) -> list[str]:
@@ -771,8 +873,6 @@ def _package_train_command(package: dict[str, Any]) -> list[str]:
 def _apply_repaired_plan_cli_args(plan: dict[str, Any], repaired_train_command: list[str], wrapper: Path) -> None:
     source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
     repaired_args = _feature_cli_tokens_from_command(repaired_train_command, source_text, _feature_cli_args(plan))
-    if not repaired_args:
-        return
     for change in plan.get("changes", []) or []:
         if not isinstance(change, dict):
             continue
@@ -846,6 +946,10 @@ def _merge_train_command_repair_record(code_dir: Path, repair: dict[str, Any]) -
     record["train_command_repair_error"] = repair.get("code_generation_failure_reason", "")
     if repair.get("repaired_train_command"):
         record["repaired_train_command"] = repair.get("repaired_train_command")
+    if repair.get("feature_resolution"):
+        record["feature_resolution"] = repair.get("feature_resolution")
+    if repair.get("command_contract_status"):
+        record["command_contract_status"] = repair.get("command_contract_status")
     modified = sorted({*(str(item) for item in record.get("modified_files", []) or []), *(str(item) for item in repair.get("modified_files", []) or [])})
     record["modified_files"] = modified
     if repair.get("notes"):
@@ -860,6 +964,8 @@ def _merge_train_command_repair_record(code_dir: Path, repair: dict[str, Any]) -
             value = repair.get(key)
             if value:
                 record[key] = value
+    elif repair.get("code_generation_failure_reason"):
+        record["command_contract_status"] = "invalid"
     path.write_text(yaml.safe_dump(record, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
@@ -994,13 +1100,15 @@ def _agent2_backtest_repair_prompt(
 ) -> str:
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版 trial/code 已通过路径、compile、runtime call contract 静态校验，但最小回测训练或输出标准化失败。请修复 selected_feature_actions 对应完整建议的运行问题，并首选返回完整目标文件 files 包。",
+        "task": "上一版 trial/code 已通过路径、compile、runtime call contract 静态校验，但最小回测训练或输出标准化失败。请修复 selected_feature_actions 对应运行问题，并返回窄 YAML edits。",
         "preferred_yaml_schema": {
-            "files": [{"path": "train.py", "content": "<完整修复后的目标文件源码>"}],
+            "edits": [{"path": "train.py", "type": "replace_function", "function": "main", "content": "<replacement function only>"}],
             "change_summary": "what runtime/standardization failure was fixed",
             "expected_training_path": "why current train_command should now run and produce output_contract files",
             "entrypoint_import_chain_checked": True,
         },
+        "accepted_edit_types": _agent2_edit_types_for_prompt(),
+        "forbidden_default_schema": "files",
         "hard_rules": [
             "Only modify copied files under trial code/; path must be basename.",
             "Do not modify labels, data split, metrics, model family, loss/objective, or original experiment source.",
@@ -1020,7 +1128,7 @@ def _agent2_backtest_repair_prompt(
         "last_agent2_code_package": _latest_agent2_package_content(raw_output_dir),
         "context_pack": context_pack,
     }
-    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    return _budgeted_agent2_yaml_prompt(payload)
 
 
 def _backtest_failure_status_for_prompt(status: dict[str, Any]) -> dict[str, Any]:
@@ -1608,7 +1716,7 @@ def _prompt_log_excerpt(text: str, limit: int = 20000) -> str:
 
 
 def _parse_logged_eval_time_response(content: str) -> dict[str, Any]:
-    text = _strip_code_fence(content)
+    text = clean_llm_yaml_text(content)
     if not text:
         return {}
     try:
@@ -2554,7 +2662,7 @@ def _audit_feature_application(plan: dict[str, Any], code_dir: Path, wrapper: Pa
         _attach_entrypoint_reachability(feature, wrapper, code_files)
     success = all(bool(item.get("applied")) for item in features)
     modified_files = modification.get("modified_files", []) or []
-    cli_only_variation = modification.get("accepted_schema") == "train_command_args" or modification.get("source") == "plan_cli_args"
+    cli_only_variation = modification.get("accepted_schema") in {"train_command_args", "existing_code_feature"} or modification.get("source") == "plan_cli_args"
     if not modified_files and not cli_only_variation:
         success = False
         for feature in features:
@@ -2618,6 +2726,8 @@ def _code_modification_status_fields(code_dir: Path) -> dict[str, Any]:
         "agent2_train_command_repair_error": modification.get("train_command_repair_error", ""),
         "agent2_train_command_contract_error_before_repair": modification.get("train_command_contract_error_before_repair", ""),
         "agent2_repaired_train_command": modification.get("repaired_train_command", []),
+        "agent2_feature_resolution": modification.get("feature_resolution", ""),
+        "agent2_command_contract_status": modification.get("command_contract_status", ""),
     }
 
 
@@ -3400,6 +3510,101 @@ def _agent2_code_generation_failure_message(modification_status: dict[str, Any],
     return "\n".join(lines) + "\n"
 
 
+def _existing_feature_resolution(code_dir: Path, wrapper: Path, plan: dict[str, Any]) -> dict[str, Any] | None:
+    changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
+    if not changes or _entrypoint_unresolved_global_calls(wrapper):
+        return None
+    code_files = sorted(path for path in code_dir.glob("*.py") if path.is_file())
+    if wrapper.exists() and wrapper not in code_files:
+        code_files.insert(0, wrapper)
+
+    cli_features: list[dict[str, Any]] = []
+    always_on_features: list[dict[str, Any]] = []
+    for change in changes:
+        requested_cli_args = _change_cli_args(change)
+        feature = _audit_single_feature_application(change, code_files, wrapper)
+        _attach_entrypoint_reachability(feature, wrapper, code_files)
+        if feature.get("applied") and _feature_has_reachable_cli_consumption(feature):
+            cli_features.append(feature)
+            continue
+
+        if not requested_cli_args:
+            return None
+        existing_change = dict(change)
+        existing_change.pop("cli_args", None)
+        existing_change.pop("cli_flag", None)
+        existing_feature = _audit_single_feature_application(existing_change, code_files, wrapper)
+        _attach_entrypoint_reachability(existing_feature, wrapper, code_files)
+        if existing_feature.get("applied"):
+            existing_feature["ignored_requested_cli_args"] = requested_cli_args
+            always_on_features.append(existing_feature)
+            continue
+        return None
+
+    feature_names = [
+        str(feature.get("feature_slug") or feature.get("feature_name") or "feature")
+        for feature in [*cli_features, *always_on_features]
+    ]
+    if always_on_features:
+        return {
+            "source": "existing_code_feature",
+            "modified_files": [],
+            "rejected_files": [],
+            "fallback_used": False,
+            "notes": [
+                "Requested feature already has reachable executable evidence in copied code; no code edit is needed: "
+                + ", ".join(list(dict.fromkeys(feature_names)))
+            ],
+            "accepted_schema": "existing_code_feature",
+            "code_generation_success": True,
+            "code_generation_failure_reason": "",
+            "failure_categories": [],
+            "normalized_rejections": [],
+            "repair_guidance_history": [],
+            "train_py_changed_reason": "",
+            "train_py_unchanged_reason": (
+                "train.py already reaches the requested feature path; unsupported feature CLI args can be removed from train_command."
+            ),
+            "entrypoint_import_chain_checked": True,
+            "feature_resolution": "existing_always_on_feature",
+            "command_contract_status": "needs_repair",
+            "existing_feature_audit": {"success": True, "features": always_on_features},
+        }
+    if cli_features:
+        return {
+            "source": "existing_cli_fast_path",
+            "modified_files": [],
+            "rejected_files": [],
+            "fallback_used": False,
+            "notes": [
+                "Enabled already parsed and consumed CLI feature path without code edits: "
+                + ", ".join(list(dict.fromkeys(feature_names)))
+            ],
+            "accepted_schema": "train_command_args",
+            "code_generation_success": True,
+            "code_generation_failure_reason": "",
+            "failure_categories": [],
+            "normalized_rejections": [],
+            "repair_guidance_history": [],
+            "train_py_changed_reason": "",
+            "train_py_unchanged_reason": "train.py already exposes, consumes, and reaches the requested feature template through existing CLI wiring.",
+            "entrypoint_import_chain_checked": True,
+            "feature_resolution": "existing_cli_feature",
+            "command_contract_status": "valid",
+            "existing_feature_audit": {"success": True, "features": cli_features},
+        }
+    return None
+
+
+def _feature_has_reachable_cli_consumption(feature: dict[str, Any]) -> bool:
+    if not feature.get("cli_args"):
+        return False
+    if not feature.get("cli_contract_success"):
+        return False
+    reachability = feature.get("cli_consumption_reachability") or {}
+    return bool(reachability.get("reachable", False))
+
+
 def _plan_can_run_as_cli_only_variation(plan: dict[str, Any], code_dir: Path, wrapper: Path) -> bool:
     validation_categories = {
         str(item.get("category") or "")
@@ -3445,6 +3650,11 @@ def _modify_trial_code_with_agent2(
         yaml.safe_dump(locator, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+    code_index = _build_agent2_code_index(code_dir, locator, plan, execution_plan, wrapper)
+    (code_dir / "agent2_code_index.yaml").write_text(
+        yaml.safe_dump(code_index, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
     base_record = {
         "source": "llm_required",
         "modified_files": [],
@@ -3453,10 +3663,16 @@ def _modify_trial_code_with_agent2(
         "editable_files": sorted(editable_files),
         "notes": [],
         "source_locator_path": (code_dir / "agent2_source_locator.yaml").as_posix(),
+        "code_index_path": (code_dir / "agent2_code_index.yaml").as_posix(),
         "attempts": [],
         "code_generation_success": False,
         "code_generation_failure_reason": "",
+        "feature_resolution": "needs_code_patch",
+        "command_contract_status": "unknown",
     }
+    existing_resolution = _existing_feature_resolution(code_dir, wrapper, plan)
+    if existing_resolution is not None:
+        return {**base_record, **existing_resolution}
     if _plan_can_run_as_cli_only_variation(plan, code_dir, wrapper):
         return {
             **base_record,
@@ -3468,6 +3684,8 @@ def _modify_trial_code_with_agent2(
             "train_py_changed_reason": "",
             "train_py_unchanged_reason": "train.py already exposes and consumes the requested feature variation through existing CLI arguments.",
             "entrypoint_import_chain_checked": True,
+            "feature_resolution": "existing_cli_feature",
+            "command_contract_status": "valid",
         }
     deterministic = _try_apply_deterministic_feature_patch(
         code_dir=code_dir,
@@ -3483,36 +3701,25 @@ def _modify_trial_code_with_agent2(
     if callable(getattr(llm_client, "available", None)) and not llm_client.available():
         return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is unavailable"}
 
-    full_context = _build_agent2_context_pack(code_dir, locator, plan, compact=False)
-    if full_context.get("context_too_large"):
-        reason = str(full_context.get("failure_reason") or "context_too_large")
-        return {
-            **base_record,
-            "notes": [reason],
-            "code_generation_failure_reason": reason,
-            "failure_categories": ["context_too_large"],
-            "normalized_rejections": [{"path": "", "reason": reason, "category": "context_too_large"}],
-        }
-
     attempts: list[dict[str, Any]] = []
-    planning_context = full_context
-    planning_prompt = _agent2_planning_prompt(plan, execution_plan, locator, planning_context)
-    plan_call = _call_agent2_llm(
-        llm_client,
-        "你是 ComboScope Agent2。请只返回 YAML，不要 Markdown。",
-        planning_prompt,
-        step="LocateCodeChangePlan",
-        attempt_index=1,
-        stream=False,
+    select_call, selected_tasks = _select_agent2_edit_tasks_with_llm(
+        llm_client=llm_client,
         raw_output_dir=raw_output_dir,
+        plan=plan,
+        execution_plan=execution_plan,
+        locator=locator,
+        code_index=code_index,
+        code_dir=code_dir,
     )
-    attempts.append(plan_call)
-    llm_change_plan = _truncate(plan_call.get("content", ""), 4000)
+    attempts.append(select_call)
+    source_slices = _build_agent2_source_slices(code_dir, locator, selected_tasks, plan)
 
     last_failure = "LLM did not produce verified code edits."
     rejected_files: list[dict[str, str]] = []
     failure_history: list[dict[str, Any]] = []
     notes: list[str] = []
+    if select_call.get("local_fallback_selected_tasks"):
+        notes.append("SelectEditTask did not return usable edit_tasks; local locator fallback selected targets.")
 
     def accept_package(package: dict[str, Any], stage_result: dict[str, Any]) -> dict[str, Any]:
         _copy_staged_modified_files(stage_result["staging_dir"], code_dir, stage_result["modified_files"])
@@ -3525,6 +3732,8 @@ def _modify_trial_code_with_agent2(
             "editable_files": sorted(editable_files),
             "notes": notes,
             "source_locator_path": (code_dir / "agent2_source_locator.yaml").as_posix(),
+            "code_index_path": (code_dir / "agent2_code_index.yaml").as_posix(),
+            "selected_edit_tasks": selected_tasks,
             "attempts": attempts,
             "accepted_schema": "edits" if package.get("edits") else "files",
             "code_generation_success": True,
@@ -3536,20 +3745,18 @@ def _modify_trial_code_with_agent2(
         }
 
     for attempt_index in range(1, AGENT2_CODEGEN_MAX_ATTEMPTS + 1):
-        compact = attempt_index > 1
-        context_pack = full_context
-        prompt = _agent2_codegen_prompt(
-            plan,
-            execution_plan,
-            locator,
-            context_pack,
-            llm_change_plan,
+        prompt = _agent2_slice_codegen_prompt(
+            plan=plan,
+            execution_plan=execution_plan,
+            locator=locator,
+            code_index=code_index,
+            source_slices=source_slices,
+            selected_tasks=selected_tasks,
             repair_guidance=_agent2_repair_guidance(failure_history, locator, plan) if failure_history else {},
-            compact=compact,
         )
         result_info = _call_agent2_llm(
             llm_client,
-            "你是 ComboScope Agent2。请只返回 YAML edits 或 files 包，不要 Markdown，不要解释。",
+            "你是 ComboScope Agent2。请只返回 YAML edits 包，不要 Markdown，不要解释。",
             prompt,
             step="GenerateCodeEdits",
             attempt_index=attempt_index,
@@ -3576,6 +3783,7 @@ def _modify_trial_code_with_agent2(
                 resource_context=resource_context,
                 editable_files=editable_files,
                 package=package,
+                allow_full_file_replacement=False,
             )
             rejected_files.extend(stage_result.get("rejected_files", []))
             notes.extend(_package_notes(package))
@@ -3587,10 +3795,19 @@ def _modify_trial_code_with_agent2(
 
         repair_stage_result = stage_result
         for repair_attempt_index in range(1, AGENT2_REPAIR_MAX_ATTEMPTS + 1):
-            repair_prompt = _agent2_repair_prompt(plan, locator, context_pack, stage_result, failure_history)
+            repair_slices = _build_agent2_repair_source_slices(code_dir, locator, selected_tasks, stage_result, plan)
+            repair_prompt = _agent2_slice_repair_prompt(
+                plan=plan,
+                execution_plan=execution_plan,
+                locator=locator,
+                code_index=code_index,
+                source_slices=repair_slices,
+                stage_result=stage_result,
+                failure_history=failure_history,
+            )
             repair_info = _call_agent2_llm(
                 llm_client,
-                "你是 ComboScope Agent2。请只返回修复后的 YAML edits 或 files 包。",
+                "你是 ComboScope Agent2。请只返回修复后的 YAML edits 包。",
                 repair_prompt,
                 step="RepairCodeEdits",
                 attempt_index=repair_attempt_index,
@@ -3618,6 +3835,7 @@ def _modify_trial_code_with_agent2(
                 resource_context=resource_context,
                 editable_files=editable_files,
                 package=repair_package,
+                allow_full_file_replacement=False,
             )
             rejected_files.extend(repair_stage_result.get("rejected_files", []))
             notes.extend(_package_notes(repair_package))
@@ -3633,19 +3851,23 @@ def _modify_trial_code_with_agent2(
         "rejected_files": rejected_files,
         "notes": notes or [last_failure],
         "attempts": attempts,
+        "code_index_path": (code_dir / "agent2_code_index.yaml").as_posix(),
+        "selected_edit_tasks": selected_tasks,
         "code_generation_success": False,
-        "code_generation_failure_reason": last_failure,
-        "failure_categories": _failure_categories_from_history(failure_history),
-        "normalized_rejections": _normalized_rejections_from_history(failure_history),
-        "repair_guidance_history": [_agent2_repair_guidance([item], locator, plan) for item in failure_history],
-        "required_corrections": _required_corrections_from_history(failure_history),
+            "code_generation_failure_reason": last_failure,
+            "failure_categories": _failure_categories_from_history(failure_history),
+            "normalized_rejections": _normalized_rejections_from_history(failure_history),
+            "repair_guidance_history": [_agent2_repair_guidance([item], locator, plan) for item in failure_history],
+            "required_corrections": _required_corrections_from_history(failure_history),
         "original_signatures": _original_signatures_from_history(failure_history, locator, plan),
         "entrypoint_import_chain": _entrypoint_import_chain_from_history(failure_history),
         "failed_stage_package_summary": _failed_stage_package_summaries(failure_history),
-        "train_py_changed_reason": "",
-        "train_py_unchanged_reason": "",
-        "entrypoint_import_chain_checked": False,
-    }
+            "train_py_changed_reason": "",
+            "train_py_unchanged_reason": "",
+            "entrypoint_import_chain_checked": False,
+            "feature_resolution": "needs_code_patch",
+            "command_contract_status": "unknown",
+        }
 
 
 def _try_apply_deterministic_feature_patch(
@@ -3670,6 +3892,7 @@ def _try_apply_deterministic_feature_patch(
         resource_context=resource_context,
         editable_files=editable_files,
         package=package,
+        allow_full_file_replacement=True,
     )
     if not stage_result.get("success"):
         _cleanup_staging_dir(stage_result.get("staging_dir", code_dir / "_agent2_staging"))
@@ -4406,7 +4629,13 @@ def _infer_insert_points(path: Path, source: str) -> list[dict[str, Any]]:
     return points[:40]
 
 
-def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: dict[str, Any], *, compact: bool) -> dict[str, Any]:
+def _build_agent2_code_index(
+    code_dir: Path,
+    locator: dict[str, Any],
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any] | None = None,
+    wrapper: Path | None = None,
+) -> dict[str, Any]:
     files: list[dict[str, Any]] = []
     total_source_chars = 0
     for path in sorted(code_dir.glob("*.py")):
@@ -4422,7 +4651,6 @@ def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: di
             {
                 "path": path.name,
                 "source_chars": len(source),
-                "source": source,
                 "imports": _python_imports_index(source),
                 "functions": _python_function_index(path, source, code_dir),
                 "call_graph": _python_function_call_graph(source),
@@ -4433,25 +4661,15 @@ def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: di
                 "candidate_functions": file_info.get("candidate_functions", []),
             }
         )
-    if total_source_chars > AGENT2_CONTEXT_CHAR_LIMIT:
-        return {
-            "context_too_large": True,
-            "failure_reason": (
-                f"context_too_large: trial Python source has {total_source_chars} chars, "
-                f"limit is {AGENT2_CONTEXT_CHAR_LIMIT}"
-            ),
-            "total_source_chars": total_source_chars,
-            "source_char_limit": AGENT2_CONTEXT_CHAR_LIMIT,
-            "files": [{"path": item["path"], "source_chars": item["source_chars"]} for item in files],
-        }
     return {
-        "prompt_policy": {
-            "compact": compact,
-            "max_source_chars": AGENT2_CONTEXT_CHAR_LIMIT,
-            "full_trial_python_sources": True,
+        "index_policy": {
+            "full_trial_python_sources": False,
+            "source_fields_omitted": True,
             "do_not_modify_original_experiment_source": True,
         },
         "feature_changes": plan.get("changes", []),
+        "agent2_execution_plan_mode": (execution_plan or {}).get("mode"),
+        "wrapper": (wrapper.name if wrapper else None),
         "total_source_chars": total_source_chars,
         "train_entrypoints": locator.get("train_entrypoints", []),
         "reachable_dependency_functions": locator.get("reachable_dependency_functions", []),
@@ -4461,6 +4679,233 @@ def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: di
         "fast_path_candidates": locator.get("fast_path_candidates", []),
         "files": files,
     }
+
+
+def _build_agent2_context_pack(code_dir: Path, locator: dict[str, Any], plan: dict[str, Any], *, compact: bool) -> dict[str, Any]:
+    code_index = _build_agent2_code_index(code_dir, locator, plan)
+    return {
+        "prompt_policy": {
+            "compact": True,
+            "max_prompt_tokens": AGENT2_PROMPT_TOKEN_LIMIT,
+            "full_trial_python_sources": False,
+            "do_not_modify_original_experiment_source": True,
+        },
+        "feature_changes": code_index.get("feature_changes", []),
+        "total_source_chars": code_index.get("total_source_chars", 0),
+        "train_entrypoints": code_index.get("train_entrypoints", []),
+        "reachable_dependency_functions": code_index.get("reachable_dependency_functions", []),
+        "signature_constraints": code_index.get("signature_constraints", []),
+        "existing_cli_args": code_index.get("existing_cli_args", []),
+        "cli_consumption_evidence": code_index.get("cli_consumption_evidence", []),
+        "fast_path_candidates": code_index.get("fast_path_candidates", []),
+        "files": code_index.get("files", []),
+    }
+
+
+def _build_agent2_source_slices(
+    code_dir: Path,
+    locator: dict[str, Any],
+    selected_tasks: list[dict[str, Any]] | None,
+    plan: dict[str, Any],
+    *,
+    context_lines: int = AGENT2_SOURCE_SLICE_CONTEXT_LINES,
+    max_slices: int = AGENT2_MAX_SOURCE_SLICES,
+) -> dict[str, Any]:
+    tasks = _normalize_agent2_selected_tasks(selected_tasks or [], code_dir)
+    if not tasks:
+        tasks = _agent2_default_edit_tasks(locator, code_dir)
+    slices: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int, str]] = set()
+    for task in tasks:
+        if len(slices) >= max_slices:
+            break
+        path_name = str(task.get("path") or "")
+        path = code_dir / path_name
+        if not path.exists() or not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8", errors="ignore")
+        function_name = str(task.get("function") or "")
+        line = _positive_int_field(task, "line")
+        source_slice = _source_slice_for_target(path, source, function_name, line, context_lines)
+        if not source_slice:
+            continue
+        key = (
+            str(source_slice.get("path") or ""),
+            int(source_slice.get("start_line") or 0),
+            int(source_slice.get("end_line") or 0),
+            str(source_slice.get("function") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        source_slice["task_reason"] = task.get("reason", "")
+        slices.append(source_slice)
+    return {
+        "slice_policy": {
+            "full_trial_python_sources": False,
+            "context_lines": context_lines,
+            "max_slices": max_slices,
+        },
+        "selected_edit_tasks": tasks[:max_slices],
+        "slices": slices,
+    }
+
+
+def _build_agent2_repair_source_slices(
+    code_dir: Path,
+    locator: dict[str, Any],
+    selected_tasks: list[dict[str, Any]] | None,
+    stage_result: dict[str, Any],
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    repair_tasks = _agent2_failure_edit_tasks(stage_result)
+    repair_tasks.extend(selected_tasks or [])
+    return _build_agent2_source_slices(
+        code_dir,
+        locator,
+        repair_tasks,
+        plan,
+        context_lines=30,
+        max_slices=4,
+    )
+
+
+def _normalize_agent2_selected_tasks(tasks: list[dict[str, Any]], code_dir: Path) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    editable_files = {path.name for path in code_dir.glob("*.py") if path.is_file()}
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        raw_path = str(item.get("path") or "")
+        path_name = Path(raw_path).name if raw_path else ""
+        if path_name not in editable_files:
+            continue
+        task = {
+            "path": path_name,
+            "function": str(item.get("function") or item.get("target_function") or ""),
+            "reason": str(item.get("reason") or item.get("purpose") or ""),
+        }
+        line = _positive_int_field(item, "line") or _positive_int_field(item, "insert_after_line")
+        if line:
+            task["line"] = line
+        normalized.append(task)
+    return normalized[:3]
+
+
+def _agent2_default_edit_tasks(locator: dict[str, Any], code_dir: Path) -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    for item in locator.get("feature_cols_builders", []) or []:
+        tasks.append(
+            {
+                "path": str(item.get("path") or ""),
+                "function": str(item.get("function") or ""),
+                "reason": "local_locator_feature_cols_builder",
+            }
+        )
+    for file_info in locator.get("candidate_files", []) or []:
+        for func in file_info.get("candidate_functions", []) or []:
+            tasks.append(
+                {
+                    "path": str(file_info.get("path") or ""),
+                    "function": str(func.get("name") or ""),
+                    "reason": "local_locator_candidate_function",
+                }
+            )
+    for entrypoint in locator.get("train_entrypoints", []) or []:
+        tasks.append(
+            {
+                "path": str(entrypoint.get("path") or ""),
+                "function": str(entrypoint.get("function") or ""),
+                "reason": "local_locator_train_entrypoint",
+            }
+        )
+    return _normalize_agent2_selected_tasks(tasks, code_dir)
+
+
+def _agent2_failure_edit_tasks(stage_result: dict[str, Any]) -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    for item in stage_result.get("normalized_rejections", []) or []:
+        path = str(item.get("path") or "")
+        if path:
+            tasks.append({"path": path, "reason": str(item.get("category") or "previous_failure")})
+    for item in stage_result.get("compile_errors", []) or []:
+        tasks.append({"path": str(item.get("path") or ""), "reason": "compile_error"})
+    for item in stage_result.get("contract_errors", []) or []:
+        task: dict[str, Any] = {
+            "path": str(item.get("path") or ""),
+            "function": str(item.get("function") or ""),
+            "reason": str(item.get("category") or "runtime_contract_error"),
+        }
+        line = _positive_int_field(item, "line")
+        if line:
+            task["line"] = line
+        tasks.append(task)
+    return tasks
+
+
+def _source_slice_for_target(
+    path: Path,
+    source: str,
+    function_name: str,
+    line: int | None,
+    context_lines: int,
+) -> dict[str, Any] | None:
+    lines = source.splitlines()
+    if not lines:
+        return None
+    target_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        tree = None
+    if tree is not None and function_name:
+        target_node = _find_function_node(tree, function_name)
+    if target_node is not None:
+        function_start = min([target_node.lineno] + [decorator.lineno for decorator in target_node.decorator_list])
+        function_end = int(getattr(target_node, "end_lineno", target_node.lineno))
+        start_line = max(1, function_start - context_lines)
+        end_line = min(len(lines), function_end + context_lines)
+        signature = _function_signature_source(target_node)
+    else:
+        anchor = line or 1
+        start_line = max(1, anchor - context_lines)
+        end_line = min(len(lines), anchor + context_lines)
+        signature = ""
+    return {
+        "path": path.name,
+        "function": function_name,
+        "signature": signature,
+        "start_line": start_line,
+        "end_line": end_line,
+        "source_chars": len("\n".join(lines[start_line - 1 : end_line])),
+        "source": "\n".join(lines[start_line - 1 : end_line]),
+        "call_points": _function_call_points(source, function_name) if function_name else [],
+    }
+
+
+def _function_call_points(source: str, function_name: str) -> list[dict[str, Any]]:
+    if not function_name:
+        return []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    points: list[dict[str, Any]] = []
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        called = ""
+        if isinstance(node.func, ast.Name):
+            called = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            called = node.func.attr
+        if called != function_name:
+            continue
+        lineno = int(getattr(node, "lineno", 0))
+        snippet = lines[lineno - 1].strip() if 0 < lineno <= len(lines) else ""
+        points.append({"line": lineno, "snippet": snippet})
+    return points[:8]
 
 
 def _python_imports_index(source: str) -> list[dict[str, Any]]:
@@ -4519,38 +4964,97 @@ def _output_write_hints(source: str) -> list[dict[str, Any]]:
     return hints[:80]
 
 
-def _agent2_planning_prompt(
+def _select_agent2_edit_tasks_with_llm(
+    *,
+    llm_client: Any,
+    raw_output_dir: Path,
     plan: dict[str, Any],
     execution_plan: dict[str, Any],
     locator: dict[str, Any],
-    context_pack: dict[str, Any],
+    code_index: dict[str, Any],
+    code_dir: Path,
+    attempt_index: int = 1,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    prompt = _agent2_select_edit_task_prompt(plan, execution_plan, locator, code_index)
+    result_info = _call_agent2_llm(
+        llm_client,
+        "你是 ComboScope Agent2。请只基于本地 code_index 选择编辑目标，并只返回 YAML。",
+        prompt,
+        step="SelectEditTask",
+        attempt_index=attempt_index,
+        stream=False,
+        raw_output_dir=raw_output_dir,
+    )
+    selected_tasks = _parse_agent2_edit_task_selection(result_info.get("content", ""))
+    selected_tasks = _normalize_agent2_selected_tasks(selected_tasks, code_dir)
+    if not selected_tasks:
+        selected_tasks = _agent2_default_edit_tasks(locator, code_dir)
+        result_info["local_fallback_selected_tasks"] = selected_tasks
+    return result_info, selected_tasks
+
+
+def _agent2_select_edit_task_prompt(
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any],
+    locator: dict[str, Any],
+    code_index: dict[str, Any],
 ) -> str:
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "基于 context_pack 中 trial/code 的完整 Python 源码，自行判断为完整实现 selected_feature_actions 需要修改哪些 trial 副本文件/函数。不要写代码，不要处理其它候选建议。",
+        "task": "Select 1-3 copied trial code functions or line insertion points for implementing selected_feature_actions. Do not write code.",
         "required_yaml_schema": {
-            "change_plan": [
-                {"path": "train.py or util.py", "functions": ["main", "build_features"], "reason": "why this file/function is the correct edit target"},
+            "edit_tasks": [
+                {
+                    "path": "train.py or util.py",
+                    "function": "main or build_features",
+                    "line": "optional insertion line when function is not enough",
+                    "reason": "why this is the smallest executable edit target",
+                }
             ],
-            "train_py_decision": "modify train.py or leave unchanged with reason",
-            "entrypoint_import_chain": "how train.py reaches modified code, using imports/calls visible in full source",
-            "locator_reasoning": "identify the smallest complete-file replacement target(s) and any signature/return constraints to preserve",
+            "train_py_decision": "modify train.py or leave unchanged with import/call-chain reason",
             "notes": ["short rationale"],
         },
-        "trial_codegen_rules": _agent2_codegen_skill_rules(),
-        "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
         "hard_boundaries": [
-            "Only edit feature construction, model feature inputs, or explicit model experiment parameters required by selected_feature_actions.",
-            "Do not change evaluation windows, split_data, train_eval_end/defaults, valid_days/test_days, label, metric, output filtering, standardization, or output contract.",
+            "Choose only files already copied under trial code/.",
+            "Use code_index outlines, signatures, insert_points, feature_cols hints, CLI args, and call graph summaries.",
+            "Do not ask for full source; full function slices will be fetched locally after this step.",
+            "Do not choose evaluation split, label, metric, output standardization, or protected evaluation functions.",
         ],
         "selected_feature_actions": primary_changes,
         "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
-        "agent2_execution_plan": execution_plan,
+        "agent2_execution_plan": _compact_agent2_execution_plan(execution_plan),
         "source_locator": _compact_agent2_source_locator(locator),
-        "context_pack": context_pack,
+        "code_index": _compact_agent2_code_index(code_index),
     }
-    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    return _budgeted_agent2_yaml_prompt(payload)
+
+
+def _parse_agent2_edit_task_selection(content: str) -> list[dict[str, Any]]:
+    if not clean_llm_yaml_text(content):
+        return []
+    try:
+        parsed = safe_load_yaml_mapping(content, agent="Agent2", step="SelectEditTasks")
+    except ValueError:
+        return []
+    raw_tasks = parsed.get("edit_tasks")
+    if raw_tasks is None:
+        raw_tasks = parsed.get("target_functions")
+    if raw_tasks is None:
+        raw_tasks = parsed.get("change_plan")
+    if not isinstance(raw_tasks, list):
+        return []
+    tasks: list[dict[str, Any]] = []
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            continue
+        functions = item.get("functions")
+        if isinstance(functions, list) and functions:
+            for function in functions[:3]:
+                tasks.append({**item, "function": str(function)})
+        else:
+            tasks.append(item)
+    return tasks[:3]
 
 
 def _agent2_codegen_prompt(
@@ -4563,14 +5067,46 @@ def _agent2_codegen_prompt(
     repair_guidance: dict[str, Any] | None = None,
     compact: bool,
 ) -> str:
+    code_index = context_pack.get("code_index") if isinstance(context_pack, dict) else {}
+    if not isinstance(code_index, dict):
+        code_index = context_pack if isinstance(context_pack, dict) else {}
+    source_slices = context_pack.get("source_slices") if isinstance(context_pack, dict) else {}
+    if not isinstance(source_slices, dict):
+        source_slices = {"slices": []}
+    return _agent2_slice_codegen_prompt(
+        plan=plan,
+        execution_plan=execution_plan,
+        locator=locator,
+        code_index=code_index,
+        source_slices=source_slices,
+        selected_tasks=source_slices.get("selected_edit_tasks", []),
+        repair_guidance=repair_guidance or {},
+    )
+
+
+def _agent2_slice_codegen_prompt(
+    *,
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any],
+    locator: dict[str, Any],
+    code_index: dict[str, Any],
+    source_slices: dict[str, Any],
+    selected_tasks: list[dict[str, Any]],
+    repair_guidance: dict[str, Any] | None = None,
+) -> str:
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "完整实现 selected_feature_actions 中的所有动作。基于 context_pack 中 trial/code 的完整源码选择修改文件，首选返回完整目标文件 files 包；不要实现其它候选建议或重写训练流程。",
+        "task": "Implement selected_feature_actions using only the provided source_slices. Return narrow YAML edits; do not return full files.",
         "preferred_yaml_schema": {
-            "files": [
+            "edits": [
                 {
                     "path": "train.py",
-                    "content": "<完整修改后的 train.py 或其它目标 .py 文件源码>",
+                    "type": "replace_function | insert_after_line | insert_before_return | replace_lines | append_module_code",
+                    "function": "required for replace_function/insert_before_return",
+                    "line": "required for insert_after_line",
+                    "start_line": "required for replace_lines",
+                    "end_line": "required for replace_lines",
+                    "content": "<only the replacement function or inserted lines>",
                 }
             ],
             "change_summary": "what changed and why it implements the requested feature",
@@ -4580,11 +5116,6 @@ def _agent2_codegen_prompt(
             "train_py_unchanged_reason": "required if train.py is not edited; explain how train.py imports/calls the changed dependency",
             "entrypoint_import_chain_checked": True,
             "notes": ["what changed"],
-        },
-        "legacy_yaml_schema_still_allowed": {
-            "edits": [
-                {"path": "util.py", "type": "add_feature_column_in_function", "function": "build_features", "content": "<small code block>"}
-            ]
         },
         "valid_edit_type_examples": [
             {"path": "util.py", "type": "append_module_code", "content": "def helper(...):\n    ..."},
@@ -4597,13 +5128,13 @@ def _agent2_codegen_prompt(
         ],
         "accepted_edit_types": _agent2_edit_types_for_prompt(),
         "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
+        "forbidden_default_schema": "files",
         "guardrails": [
             "path must be basename under trial code/ only.",
-            "Prefer returning full files for every modified .py file. Legacy edits are allowed only for small local changes.",
-            "Every legacy edits item must include one accepted type.",
-            "Use the complete source in context_pack.files[].source plus train_entrypoints, reachable_dependency_functions, signature_constraints, existing_cli_args, cli_consumption_evidence, and fast_path_candidates before choosing an edit target.",
+            "Every edits item must include one accepted type.",
+            "Use source_slices plus code_index summaries; do not rely on or request full trial source.",
             "fast_path_candidates are hints only; do not invent new deterministic business templates from them.",
-            "Make the smallest source change that is likely to pass the current train_command and output_contract, but return the full modified target file when using files.",
+            "Make the smallest source change that is likely to pass the current train_command and output_contract.",
             "Implement every action in selected_feature_actions; ignore lower-priority candidate_experiments and extra suggested features.",
             "If selected_feature_actions contains multiple coordinated actions, wire all of them into the reachable training path or explain only through executable code evidence why a source-supported CLI action needs no code edit.",
             "If selected_feature_actions or agent2_execution_plan introduces a new CLI argument, either modify copied train.py so argparse defines and reachable training code consumes that argument, or return a corrected train_command that removes the unused argument and explain why the feature does not need a command switch.",
@@ -4632,14 +5163,15 @@ def _agent2_codegen_prompt(
         "selected_feature_actions": primary_changes,
         "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
-        "agent2_execution_plan": execution_plan,
+        "agent2_execution_plan": _compact_agent2_execution_plan(execution_plan),
         "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
-        "llm_change_plan": llm_change_plan,
+        "selected_edit_tasks": selected_tasks,
         "repair_guidance_from_previous_failures": repair_guidance or {},
         "source_locator": _compact_agent2_source_locator(locator),
-        "context_pack": context_pack,
+        "code_index": _compact_agent2_code_index(code_index),
+        "source_slices": _compact_source_slices(source_slices),
     }
-    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    return _budgeted_agent2_yaml_prompt(payload)
 
 
 def _agent2_repair_prompt(
@@ -4649,10 +5181,37 @@ def _agent2_repair_prompt(
     stage_result: dict[str, Any],
     failure_history: list[dict[str, Any]],
 ) -> str:
+    code_index = context_pack.get("code_index") if isinstance(context_pack, dict) else {}
+    if not isinstance(code_index, dict):
+        code_index = context_pack if isinstance(context_pack, dict) else {}
+    source_slices = context_pack.get("source_slices") if isinstance(context_pack, dict) else {}
+    if not isinstance(source_slices, dict):
+        source_slices = {"slices": []}
+    return _agent2_slice_repair_prompt(
+        plan=plan,
+        execution_plan={},
+        locator=locator,
+        code_index=code_index,
+        source_slices=source_slices,
+        stage_result=stage_result,
+        failure_history=failure_history,
+    )
+
+
+def _agent2_slice_repair_prompt(
+    *,
+    plan: dict[str, Any],
+    execution_plan: dict[str, Any],
+    locator: dict[str, Any],
+    code_index: dict[str, Any],
+    source_slices: dict[str, Any],
+    stage_result: dict[str, Any],
+    failure_history: list[dict[str, Any]],
+) -> str:
     repair_guidance = _agent2_repair_guidance(failure_history, locator, plan)
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复 selected_feature_actions 对应的完整建议，首选返回修复后的完整目标文件 files 包。",
+        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复失败编辑项，返回窄 YAML edits，不要返回完整 files。",
         "repair_priorities": [
             "If failure mentions unsupported edit type, every edits item must include one accepted edit type; prefer narrow edits.",
             "If failure mentions signature incompatible, preserve every original parameter and existing keyword call.",
@@ -4670,15 +5229,17 @@ def _agent2_repair_prompt(
             "Repair the concrete failure; do not regenerate an unrelated full training pipeline.",
         ],
         "preferred_yaml_schema": {
-            "files": [{"path": "train.py", "content": "<完整修复后的目标文件源码>"}],
+            "edits": [{"path": "train.py", "type": "replace_function", "function": "main", "content": "<replacement function only>"}],
             "train_command": "optional corrected argv token list when the command contract must change",
             "change_summary": "what was fixed",
             "expected_training_path": "why the repaired code should run",
         },
         "accepted_edit_types": _agent2_edit_types_for_prompt(),
         "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
+        "forbidden_default_schema": "files",
         "trial_codegen_rules": _agent2_codegen_skill_rules(repair_guidance.get("failure_categories", [])),
-        "source_evaluation_context": (context_pack or {}).get("source_evaluation_context", {}),
+        "category_repair_rules": _agent2_category_repair_rules(repair_guidance.get("failure_categories", [])),
+        "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
         "selected_feature_actions": primary_changes,
         "primary_feature_change": primary_changes[0] if primary_changes else {},
         "experiment_plan": _compact_experiment_plan(plan),
@@ -4695,9 +5256,10 @@ def _agent2_repair_prompt(
             "rejected_files": stage_result.get("rejected_files", []),
         },
         "all_previous_failures": [_sanitize_agent2_failure(item) for item in failure_history],
-        "context_pack": context_pack,
+        "code_index": _compact_agent2_code_index(code_index),
+        "source_slices": _compact_source_slices(source_slices),
     }
-    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    return _budgeted_agent2_yaml_prompt(payload)
 
 
 def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> str:
@@ -4724,6 +5286,20 @@ def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> 
             "label/metric/output standardization exactly, then implement only the requested feature/model-input change."
         )
     return _truncate("\n\n".join(sections), 5200)
+
+
+def _agent2_category_repair_rules(failure_categories: list[str] | None = None) -> list[str]:
+    categories = {str(item) for item in failure_categories or []}
+    rules: list[str] = []
+    if "signature_incompatible" in categories:
+        rules.append("Copy the original function signature exactly and preserve return arity.")
+    if "runtime_contract_error" in categories:
+        rules.append("Read the callee signature from contract_errors/source_locator before editing the failing call.")
+    if "no_executable_evidence" in categories:
+        rules.append("Add executable evidence through a real feature column/helper call or consumed CLI path.")
+    if "evaluation_scope_modified" in categories:
+        rules.append("Restore protected split/evaluation/label/metric/output code and edit only feature/model-input logic.")
+    return rules
 
 
 def _agent2_edit_types_for_prompt() -> list[str]:
@@ -4787,6 +5363,89 @@ def _compact_agent2_source_locator(locator: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compact_agent2_code_index(code_index: dict[str, Any]) -> dict[str, Any]:
+    files: list[dict[str, Any]] = []
+    for file_info in code_index.get("files", []) or []:
+        compact_functions = []
+        for func in file_info.get("functions", []) or []:
+            compact_functions.append(
+                {
+                    "name": func.get("name"),
+                    "line": func.get("line"),
+                    "end_line": func.get("end_line"),
+                    "signature": func.get("signature"),
+                    "accepted_keywords": func.get("accepted_keywords", []),
+                    "call_keywords": func.get("call_keywords", []),
+                    "return_arities": func.get("return_arities", []),
+                    "calls": (func.get("calls", []) or [])[:12],
+                }
+            )
+        files.append(
+            {
+                "path": file_info.get("path"),
+                "source_chars": file_info.get("source_chars"),
+                "imports": (file_info.get("imports", []) or [])[:12],
+                "functions": compact_functions[:25],
+                "call_graph": {
+                    str(name): calls[:20] if isinstance(calls, list) else calls
+                    for name, calls in list((file_info.get("call_graph") or {}).items())[:20]
+                },
+                "argparse_args": (file_info.get("argparse_args", []) or [])[:20],
+                "output_write_hints": (file_info.get("output_write_hints", []) or [])[:12],
+                "outline": (file_info.get("outline", []) or [])[:35],
+                "insert_points": (file_info.get("insert_points", []) or [])[:16],
+                "candidate_functions": (file_info.get("candidate_functions", []) or [])[:8],
+            }
+        )
+    return {
+        "index_policy": code_index.get("index_policy", {}),
+        "total_source_chars": code_index.get("total_source_chars", 0),
+        "train_entrypoints": (code_index.get("train_entrypoints", []) or [])[:8],
+        "reachable_dependency_functions": (code_index.get("reachable_dependency_functions", []) or [])[:6],
+        "signature_constraints": (code_index.get("signature_constraints", []) or [])[:20],
+        "existing_cli_args": (code_index.get("existing_cli_args", []) or [])[:20],
+        "cli_consumption_evidence": (code_index.get("cli_consumption_evidence", []) or [])[:12],
+        "fast_path_candidates": (code_index.get("fast_path_candidates", []) or [])[:6],
+        "files": files[:6],
+    }
+
+
+def _compact_source_slices(source_slices: dict[str, Any]) -> dict[str, Any]:
+    slices: list[dict[str, Any]] = []
+    for item in source_slices.get("slices", []) or []:
+        slices.append(
+            {
+                "path": item.get("path"),
+                "function": item.get("function"),
+                "signature": item.get("signature"),
+                "start_line": item.get("start_line"),
+                "end_line": item.get("end_line"),
+                "source_chars": item.get("source_chars"),
+                "task_reason": item.get("task_reason", ""),
+                "call_points": (item.get("call_points", []) or [])[:6],
+                "source": str(item.get("source") or ""),
+            }
+        )
+    return {
+        "slice_policy": source_slices.get("slice_policy", {}),
+        "selected_edit_tasks": (source_slices.get("selected_edit_tasks", []) or [])[:4],
+        "slices": slices[:AGENT2_MAX_SOURCE_SLICES],
+    }
+
+
+def _compact_agent2_execution_plan(execution_plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "agent": execution_plan.get("agent"),
+        "trial_id": execution_plan.get("trial_id"),
+        "mode": execution_plan.get("mode"),
+        "source_entrypoint": execution_plan.get("source_entrypoint"),
+        "python_dependencies": execution_plan.get("python_dependencies", []),
+        "train_command": execution_plan.get("train_command", []),
+        "output_contract": execution_plan.get("output_contract", {}),
+        "source_evaluation_context": execution_plan.get("source_evaluation_context", {}),
+    }
+
+
 def _call_agent2_llm(
     llm_client: Any,
     system_prompt: str,
@@ -4798,6 +5457,42 @@ def _call_agent2_llm(
     raw_output_dir: Path | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    system_prompt, user_prompt = append_yaml_output_contract(system_prompt, user_prompt)
+    model_hint = str(getattr(llm_client, "model", "") or getattr(llm_client, "model_name", "") or "")
+    prompt_token_estimate = _estimate_prompt_tokens(user_prompt, model_hint)
+    budget_limit = AGENT2_PROMPT_TOKEN_LIMIT
+    budget_action = "within_budget" if prompt_token_estimate <= budget_limit else "prompt_budget_exceeded"
+    if prompt_token_estimate > budget_limit:
+        call_record = {
+            "step": step,
+            "attempt_index": attempt_index,
+            "prompt_chars": len(user_prompt),
+            "prompt_token_estimate": prompt_token_estimate,
+            "budget_limit": budget_limit,
+            "budget_action": budget_action,
+            "timeout_seconds": AGENT2_CODEGEN_TIMEOUT,
+            "streaming_used": bool(stream),
+            "duration_seconds": time.perf_counter() - started,
+            "success": False,
+            "error": f"prompt_budget_exceeded: estimate {prompt_token_estimate} > limit {budget_limit}",
+            "content": "",
+            "output_chars": 0,
+            "attempt_count": 0,
+            "retry_count": 0,
+            "retry_errors": [],
+        }
+        raw_path = _write_agent2_raw_llm_output(
+            raw_output_dir,
+            step=step,
+            attempt_index=attempt_index,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            call_record=call_record,
+        )
+        if raw_path:
+            call_record["raw_output_path"] = raw_path
+        _append_agent2_llm_call_jsonl(raw_output_dir, call_record)
+        return call_record
     try:
         result = llm_client.complete_with_usage(
             system_prompt,
@@ -4815,6 +5510,9 @@ def _call_agent2_llm(
         "step": step,
         "attempt_index": attempt_index,
         "prompt_chars": len(user_prompt),
+        "prompt_token_estimate": prompt_token_estimate,
+        "budget_limit": budget_limit,
+        "budget_action": budget_action,
         "timeout_seconds": getattr(result, "timeout_seconds", AGENT2_CODEGEN_TIMEOUT),
         "streaming_used": bool(getattr(result, "streaming_used", stream)),
         "duration_seconds": duration,
@@ -4836,6 +5534,7 @@ def _call_agent2_llm(
     )
     if raw_path:
         call_record["raw_output_path"] = raw_path
+    _append_agent2_llm_call_jsonl(raw_output_dir, call_record)
     return call_record
 
 
@@ -4860,6 +5559,9 @@ def _write_agent2_raw_llm_output(
         "success": bool(call_record.get("success")),
         "error": call_record.get("error"),
         "prompt_chars": call_record.get("prompt_chars"),
+        "prompt_token_estimate": call_record.get("prompt_token_estimate"),
+        "budget_limit": call_record.get("budget_limit"),
+        "budget_action": call_record.get("budget_action"),
         "output_chars": call_record.get("output_chars"),
         "attempt_count": call_record.get("attempt_count"),
         "retry_count": call_record.get("retry_count"),
@@ -4872,15 +5574,33 @@ def _write_agent2_raw_llm_output(
     return path.as_posix()
 
 
+def _append_agent2_llm_call_jsonl(raw_output_dir: Path | None, call_record: dict[str, Any]) -> None:
+    if raw_output_dir is None:
+        return
+    raw_output_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "agent": "Agent2",
+        "step": call_record.get("step"),
+        "attempt_index": call_record.get("attempt_index"),
+        "success": bool(call_record.get("success")),
+        "error": call_record.get("error"),
+        "prompt_chars": call_record.get("prompt_chars"),
+        "prompt_token_estimate": call_record.get("prompt_token_estimate"),
+        "budget_limit": call_record.get("budget_limit"),
+        "budget_action": call_record.get("budget_action"),
+        "output_chars": call_record.get("output_chars"),
+        "raw_output_path": call_record.get("raw_output_path", ""),
+    }
+    with (raw_output_dir / "llm_calls.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
 def _parse_agent2_code_package(content: str) -> dict[str, Any] | None:
-    text = _strip_code_fence(content)
-    if not text:
+    if not clean_llm_yaml_text(content):
         return None
     try:
-        parsed = yaml.safe_load(text) or {}
-    except Exception:
-        return None
-    if not isinstance(parsed, dict):
+        parsed = safe_load_yaml_mapping(content, agent="Agent2", step="CodePackage")
+    except ValueError:
         return None
     if isinstance(parsed.get("edits"), list) or isinstance(parsed.get("files"), list) or isinstance(parsed.get("train_command"), list):
         return parsed
@@ -4974,10 +5694,24 @@ def _failure_category_from_reason(reason: str) -> str:
         return "compile_error"
     if "runtime call contract" in lowered or "missing required parameter" in lowered or "too many positional" in lowered:
         return "runtime_contract_error"
+    if (
+        "train_command" in lowered
+        and (
+            "unsupported argument" in lowered
+            or "missing value" in lowered
+            or "unexpected positional" in lowered
+            or "invalid value" in lowered
+        )
+    ):
+        return "train_command_contract_error"
     if "evaluation scope" in lowered or "protected evaluation" in lowered or "protected argparse" in lowered:
         return "evaluation_scope_modified"
     if "context_too_large" in lowered:
         return "context_too_large"
+    if "prompt_budget_exceeded" in lowered:
+        return "prompt_budget_exceeded"
+    if "full-file replacement is not allowed" in lowered:
+        return "full_file_replacement_disallowed"
     if _is_llm_network_error_reason(lowered):
         return "llm_network_error"
     if (
@@ -4988,7 +5722,7 @@ def _failure_category_from_reason(reason: str) -> str:
     ):
         return "no_executable_evidence"
     if "valid yaml" in lowered or "no accepted files" in lowered or "empty" in lowered or "mapping" in lowered:
-        return "invalid_package"
+        return "invalid_yaml_package"
     return "unknown"
 
 
@@ -5030,6 +5764,8 @@ def _required_corrections_for_failure(
         corrections.append("Fix syntax/import errors before changing strategy; returned files must compile with python compile().")
     if "runtime_contract_error" in categories:
         corrections.append("Fix local function calls so every required argument is passed and no unknown keyword or extra positional argument is used.")
+    if "train_command_contract_error" in categories:
+        corrections.append("Repair train_command so every argv flag is defined by copied train.py argparse, or remove unused feature CLI args when the feature is already active in code.")
     if "evaluation_scope_modified" in categories:
         corrections.append(
             "Revert changes to split/evaluation windows/train_eval_end/valid_days/test_days/label/metric/output standardization and edit only feature or model-input code."
@@ -5046,10 +5782,14 @@ def _required_corrections_for_failure(
         )
         if any("not reachable from train.py" in str(item.get("reason") or "") for item in normalized_rejections):
             corrections.append("Modify train.py or the dependency call chain so train.py imports and calls the changed feature path.")
-    if "invalid_package" in categories:
+    if "invalid_package" in categories or "invalid_yaml_package" in categories:
         corrections.append("Return a valid YAML mapping with edits or files; do not return Markdown or commentary.")
     if "context_too_large" in categories:
         corrections.append("Reduce copied trial Python dependencies or split the trial before asking Agent2 to generate code.")
+    if "prompt_budget_exceeded" in categories:
+        corrections.append("Reduce Agent2 source_slices/code_index or split code generation into smaller edit tasks before retrying.")
+    if "full_file_replacement_disallowed" in categories:
+        corrections.append("Return narrow YAML edits instead of files; use replace_function or line-level edits for the selected slices.")
     if "llm_network_error" in categories:
         corrections.append("Check LLM API key, provider base URL, proxy settings, and transient gateway health; then retry Agent2 code generation.")
     for item in normalized_rejections:
@@ -5174,6 +5914,8 @@ def _must_not_repeat_for_categories(categories: list[str]) -> list[str]:
             + ", ".join(sorted(AGENT2_ACCEPTED_EDIT_TYPES))
             + "."
         )
+    if "full_file_replacement_disallowed" in categories:
+        rules.append("Do not return files; return YAML edits with accepted edit types only.")
     if "no_executable_evidence" in categories:
         rules.append("Do not add metadata-only comments, unused helpers, unconsumed feature columns, or feature names only in comments.")
     if "runtime_contract_error" in categories:
@@ -5204,6 +5946,7 @@ def _stage_agent2_code_package(
     resource_context: dict[str, Any],
     editable_files: set[str],
     package: dict[str, Any],
+    allow_full_file_replacement: bool = False,
 ) -> dict[str, Any]:
     staging_dir = code_dir / "_agent2_staging"
     _cleanup_staging_dir(staging_dir)
@@ -5213,7 +5956,12 @@ def _stage_agent2_code_package(
 
     rejected: list[dict[str, str]] = []
     modified_files: set[str] = set()
-    accepted_files, file_rejections = _validate_agent2_file_package(package, editable_files, code_dir)
+    accepted_files, file_rejections = _validate_agent2_file_package(
+        package,
+        editable_files,
+        code_dir,
+        allow_full_file_replacement=allow_full_file_replacement,
+    )
     rejected.extend(file_rejections)
     for rel_path, content in accepted_files.items():
         (staging_dir / rel_path).write_text(_rewrite_data_paths(content, resource_context), encoding="utf-8")
@@ -5936,6 +6684,140 @@ def _truncate(text: str, limit: int) -> str:
     return text[: max(limit - 80, 0)] + f"\n# ... truncated {len(text) - limit} chars ..."
 
 
+def _budgeted_agent2_yaml_prompt(payload: dict[str, Any], max_prompt_tokens: int = AGENT2_PROMPT_TOKEN_LIMIT) -> str:
+    prompt, _ = _enforce_prompt_token_budget(payload, max_prompt_tokens=max_prompt_tokens)
+    return prompt
+
+
+def _enforce_prompt_token_budget(
+    payload: dict[str, Any],
+    *,
+    max_prompt_tokens: int = AGENT2_PROMPT_TOKEN_LIMIT,
+) -> tuple[str, dict[str, Any]]:
+    target_prompt_tokens = max(1, max_prompt_tokens - 500)
+    working = dict(payload)
+    working["prompt_budget"] = {
+        "budget_limit": max_prompt_tokens,
+        "budget_action": "initial",
+    }
+    text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+    estimate = _estimate_prompt_tokens(text)
+    if estimate <= target_prompt_tokens:
+        working["prompt_budget"] = {
+            "prompt_token_estimate": estimate,
+            "prompt_chars": len(text),
+            "budget_limit": max_prompt_tokens,
+            "budget_action": "within_budget",
+        }
+        text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+        return text, working["prompt_budget"]
+
+    budget_action = "compacted"
+    for slice_limit in (6000, 3500, 2000, 1200, 700):
+        working = _compact_agent2_prompt_payload(payload, source_char_limit=slice_limit)
+        working["prompt_budget"] = {
+            "budget_limit": max_prompt_tokens,
+            "budget_action": budget_action,
+            "source_slice_char_limit": slice_limit,
+        }
+        text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+        estimate = _estimate_prompt_tokens(text)
+        if estimate <= target_prompt_tokens:
+            working["prompt_budget"] = {
+                "prompt_token_estimate": estimate,
+                "prompt_chars": len(text),
+                "budget_limit": max_prompt_tokens,
+                "budget_action": budget_action,
+                "source_slice_char_limit": slice_limit,
+            }
+            text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+            return text, working["prompt_budget"]
+        budget_action = "aggressively_compacted"
+
+    working = _compact_agent2_prompt_payload(payload, source_char_limit=400, aggressive=True)
+    working["prompt_budget"] = {
+        "budget_limit": max_prompt_tokens,
+        "budget_action": "prompt_budget_exceeded",
+    }
+    text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+    estimate = _estimate_prompt_tokens(text)
+    working["prompt_budget"] = {
+        "prompt_token_estimate": estimate,
+        "prompt_chars": len(text),
+        "budget_limit": max_prompt_tokens,
+        "budget_action": "prompt_budget_exceeded" if estimate > max_prompt_tokens else "aggressively_compacted",
+    }
+    text = yaml.safe_dump(working, allow_unicode=True, sort_keys=False)
+    return text, working["prompt_budget"]
+
+
+def _compact_agent2_prompt_payload(
+    payload: dict[str, Any],
+    *,
+    source_char_limit: int,
+    aggressive: bool = False,
+) -> dict[str, Any]:
+    compact = dict(payload)
+    if "trial_codegen_rules" in compact:
+        compact["trial_codegen_rules"] = _truncate(str(compact.get("trial_codegen_rules") or ""), 1800 if not aggressive else 800)
+    if isinstance(compact.get("agent2_execution_plan"), dict):
+        compact["agent2_execution_plan"] = _compact_agent2_execution_plan(compact["agent2_execution_plan"])
+    if isinstance(compact.get("code_index"), dict):
+        code_index = _compact_agent2_code_index(compact["code_index"])
+        if aggressive:
+            code_index["files"] = [
+                {
+                    **file_info,
+                    "functions": (file_info.get("functions", []) or [])[:8],
+                    "outline": (file_info.get("outline", []) or [])[:12],
+                    "insert_points": (file_info.get("insert_points", []) or [])[:6],
+                    "candidate_functions": (file_info.get("candidate_functions", []) or [])[:4],
+                    "call_graph": {},
+                }
+                for file_info in (code_index.get("files", []) or [])[:3]
+            ]
+            code_index["signature_constraints"] = (code_index.get("signature_constraints", []) or [])[:8]
+        compact["code_index"] = code_index
+    if isinstance(compact.get("source_locator"), dict) and aggressive:
+        locator = dict(compact["source_locator"])
+        locator["candidate_files"] = (locator.get("candidate_files", []) or [])[:2]
+        locator["signature_constraints"] = (locator.get("signature_constraints", []) or [])[:8]
+        compact["source_locator"] = locator
+    if isinstance(compact.get("source_slices"), dict):
+        compact["source_slices"] = _truncate_agent2_source_slices(
+            compact["source_slices"],
+            source_char_limit=source_char_limit,
+            max_slices=3 if aggressive else AGENT2_MAX_SOURCE_SLICES,
+        )
+    return compact
+
+
+def _truncate_agent2_source_slices(
+    source_slices: dict[str, Any],
+    *,
+    source_char_limit: int,
+    max_slices: int,
+) -> dict[str, Any]:
+    compact = _compact_source_slices(source_slices)
+    trimmed: list[dict[str, Any]] = []
+    for item in (compact.get("slices", []) or [])[:max_slices]:
+        source = str(item.get("source") or "")
+        trimmed.append({**item, "source": _truncate(source, source_char_limit), "source_chars": len(source)})
+    return {**compact, "slices": trimmed}
+
+
+def _estimate_prompt_tokens(text: str, model_hint: str | None = None) -> int:
+    try:
+        import tiktoken  # type: ignore
+
+        encoding = tiktoken.encoding_for_model(model_hint or "gpt-4o")
+        return len(encoding.encode(text))
+    except Exception:
+        ascii_chars = sum(1 for char in text if ord(char) < 128)
+        non_ascii_chars = len(text) - ascii_chars
+        return max(1, int((ascii_chars / 3.5) + (non_ascii_chars / 1.5)) + 1)
+
+
 def _bounded_yaml_dump(payload: dict[str, Any], limit: int) -> str:
     text = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     if len(text) <= limit:
@@ -5981,14 +6863,13 @@ def _read_editable_code_files(code_dir: Path, editable_files: set[str]) -> list[
 
 
 def _parse_agent2_file_package(content: str) -> dict[str, Any] | None:
-    text = _strip_code_fence(content)
-    if not text:
+    if not clean_llm_yaml_text(content):
         return None
     try:
-        parsed = yaml.safe_load(text) or {}
-    except Exception:
+        parsed = safe_load_yaml_mapping(content, agent="Agent2", step="FilePackage")
+    except ValueError:
         return None
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), list):
+    if not isinstance(parsed.get("files"), list):
         return None
     return parsed
 
@@ -5997,6 +6878,8 @@ def _validate_agent2_file_package(
     package: dict[str, Any],
     editable_files: set[str],
     code_dir: Path,
+    *,
+    allow_full_file_replacement: bool = False,
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
     accepted: dict[str, str] = {}
     rejected: list[dict[str, str]] = []
@@ -6012,6 +6895,26 @@ def _validate_agent2_file_package(
             continue
         if not isinstance(content, str) or not content.strip():
             rejected.append({"path": raw_path, "reason": "content is empty or not a string"})
+            continue
+        if not allow_full_file_replacement:
+            rejected.append(
+                {
+                    "path": raw_path,
+                    "reason": "full-file replacement is not allowed for this Agent2 step; return narrow YAML edits instead",
+                }
+            )
+            continue
+        token_estimate = _estimate_prompt_tokens(content)
+        if token_estimate > AGENT2_PROMPT_TOKEN_LIMIT:
+            rejected.append(
+                {
+                    "path": raw_path,
+                    "reason": (
+                        "full-file replacement exceeds token budget: "
+                        f"estimate {token_estimate} > limit {AGENT2_PROMPT_TOKEN_LIMIT}"
+                    ),
+                }
+            )
             continue
         full_file_reason = _full_file_replacement_guardrail_reason(code_dir / normalized_path, content)
         if full_file_reason:
@@ -6094,6 +6997,8 @@ def _write_code_modification_record(
         "editable_files": modification.get("editable_files", []),
         "notes": modification.get("notes", []),
         "source_locator_path": modification.get("source_locator_path"),
+        "code_index_path": modification.get("code_index_path"),
+        "selected_edit_tasks": modification.get("selected_edit_tasks", []),
         "attempts": [_sanitize_attempt_record(item) for item in modification.get("attempts", [])],
         "accepted_schema": modification.get("accepted_schema"),
         "code_generation_success": modification.get("code_generation_success"),
@@ -6115,6 +7020,8 @@ def _write_code_modification_record(
         "train_command_repair_error": modification.get("train_command_repair_error", ""),
         "train_command_contract_error_before_repair": modification.get("train_command_contract_error_before_repair", ""),
         "repaired_train_command": modification.get("repaired_train_command", []),
+        "feature_resolution": modification.get("feature_resolution", ""),
+        "command_contract_status": modification.get("command_contract_status", ""),
         "copied_data_files": resource_context.get("copied_files", {}),
         "agent2_backtest_repair": modification.get("source") == "llm_backtest_repair",
         "note": "这些文件都是 trial/code 中的训练副本；原实验代码未被覆盖。",
@@ -6134,6 +7041,10 @@ def _update_code_modification_runtime_fields(
         return
     record["final_train_command"] = train_command
     record["train_command_normalizations"] = train_command_normalizations or []
+    if not record.get("feature_resolution"):
+        record["feature_resolution"] = "needs_code_patch"
+    if not record.get("command_contract_status"):
+        record["command_contract_status"] = "valid"
     record["entrypoint_import_chain_checked"] = bool(feature_audit.get("entrypoint_import_chain_checked", False))
     modified_files = {str(item) for item in record.get("modified_files", []) or []}
     if "train.py" in modified_files and not record.get("train_py_changed_reason"):
@@ -6155,15 +7066,7 @@ def _sanitize_attempt_record(attempt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _strip_code_fence(content: str) -> str:
-    text = (content or "").strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    return text
+    return strip_code_fence(content)
 
 
 def _patch_trial_train_source(

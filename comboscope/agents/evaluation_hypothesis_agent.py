@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from comboscope.core.schemas import ExperimentPlan, FeatureHypothesis
 from comboscope.runtime.artifact_adapter import read_csv_records, write_json
+from comboscope.runtime.yaml_utils import append_yaml_output_contract, safe_load_yaml_mapping, strip_code_fence
 
 
 FEATURE_HYPOTHESIS_REQUIRED_KEYS = {"target_problem", "hypothesis", "evidence", "proposed_features"}
@@ -236,6 +237,7 @@ def _complete_yaml_mapping(llm_client: Any, system_prompt: str, prompt: str, *, 
 
 
 def _complete_llm_text(llm_client: Any, system_prompt: str, prompt: str, *, agent: str, step: str) -> str:
+    system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
     if hasattr(llm_client, "complete_with_usage"):
         result = llm_client.complete_with_usage(system_prompt, prompt, agent=agent, step=step)
         if not getattr(result, "success", False) or not getattr(result, "content", ""):
@@ -251,13 +253,7 @@ def _complete_llm_text(llm_client: Any, system_prompt: str, prompt: str, *, agen
 
 
 def _parse_yaml_mapping(raw: str, *, agent: str, step: str) -> dict[str, Any]:
-    try:
-        parsed = yaml.safe_load(_strip_code_fence(str(raw))) or {}
-    except Exception as exc:  # noqa: BLE001 - convert parser errors to model contract failures.
-        raise ValueError(f"{agent} {step} did not return valid YAML") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{agent} {step} must return a YAML mapping")
-    return parsed
+    return safe_load_yaml_mapping(str(raw), agent=agent, step=step)
 
 
 def _complete_feature_hypothesis(llm_client: Any, system_prompt: str, prompt: str, *, agent: str, step: str) -> dict[str, Any]:
@@ -312,11 +308,48 @@ def _validate_feature_hypothesis_with_repair(
 
 def _normalize_feature_hypothesis_mapping(data: dict[str, Any]) -> dict[str, Any]:
     if FEATURE_HYPOTHESIS_REQUIRED_KEYS & set(data):
-        return data
+        return _normalize_feature_hypothesis_fields(data)
     wrapped = data.get("feature_hypothesis")
     if len(data) == 1 and isinstance(wrapped, dict):
-        return wrapped
+        return _normalize_feature_hypothesis_fields(wrapped)
     return data
+
+
+def _normalize_feature_hypothesis_fields(data: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(data)
+    if "evidence" in normalized:
+        normalized["evidence"] = _normalize_evidence_items(normalized["evidence"])
+    proposed_features = normalized.get("proposed_features")
+    if isinstance(proposed_features, list):
+        normalized_features = []
+        for feature in proposed_features:
+            if isinstance(feature, dict):
+                normalized_feature = dict(feature)
+                if "evidence" in normalized_feature:
+                    normalized_feature["evidence"] = _normalize_evidence_items(normalized_feature["evidence"])
+                normalized_features.append(normalized_feature)
+            else:
+                normalized_features.append(feature)
+        normalized["proposed_features"] = normalized_features
+    return normalized
+
+
+def _normalize_evidence_items(value: Any) -> Any:
+    if not isinstance(value, list):
+        return value
+    normalized = []
+    for item in value:
+        if isinstance(item, str):
+            normalized.append(item)
+        elif isinstance(item, dict) and len(item) == 1:
+            key, item_value = next(iter(item.items()))
+            if isinstance(item_value, str):
+                normalized.append(f"{key}: {item_value}")
+            else:
+                normalized.append(item)
+        else:
+            normalized.append(item)
+    return normalized
 
 
 def _repair_feature_hypothesis_yaml(
@@ -357,6 +390,7 @@ def _repair_feature_hypothesis_yaml(
                 "Do not invent business-specific defaults or fallback feature ideas.",
                 "cli_args must be a list of real argv tokens only: no whitespace inside a token, no parentheses, and no explanatory text.",
                 "Put any explanation for a CLI flag in construction, not in cli_args.",
+                "Quote evidence strings that contain ':' so YAML does not parse them as mappings.",
             ],
             "validation_error": str(validation_error),
             "invalid_yaml_data": invalid_data,
@@ -381,15 +415,7 @@ def _truncate_text(value: str, limit: int) -> str:
 
 
 def _strip_code_fence(text: str) -> str:
-    stripped = text.strip()
-    if not stripped.startswith("```"):
-        return stripped
-    lines = stripped.splitlines()
-    if lines and lines[0].startswith("```"):
-        lines = lines[1:]
-    if lines and lines[-1].strip().startswith("```"):
-        lines = lines[:-1]
-    return "\n".join(lines).strip()
+    return strip_code_fence(text)
 
 
 def _candidate_experiments(feature_hypothesis: dict[str, Any]) -> list[dict[str, Any]]:

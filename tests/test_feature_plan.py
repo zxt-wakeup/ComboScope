@@ -128,6 +128,90 @@ def test_feature_hypothesis_unwraps_common_model_wrapper() -> None:
     assert hypothesis["proposed_features"][0]["feature_name"] == "wrapped_recent_trend"
 
 
+def test_feature_hypothesis_prompt_includes_yaml_output_contract() -> None:
+    llm = FakeLLM(_feature_hypothesis_yaml("contracted_recent_trend"))
+
+    generate_real_feature_hypothesis(
+        {"main_problem": "segment_underestimate", "evidence": ["bias evidence"]},
+        "rules",
+        llm,
+    )
+
+    assert "ComboScope YAML output contract" in llm.calls[0]["system_prompt"]
+    assert "Return exactly one YAML mapping" in llm.calls[0]["user_prompt"]
+
+
+def test_feature_hypothesis_normalizes_yaml_mapping_evidence_items() -> None:
+    raw = """
+target_problem: package_granularity_high_wape_overestimation_dominant
+hypothesis: Zero-demand evidence suggests a sparsity feature may reduce overestimation.
+evidence:
+- Overall WAPE=0.70 and positive bias=0.17
+- low_target;overestimate;not_holiday: 14906 rows with actual_sum=0.0 but abs_error_sum=20120.8
+- Top badcase: store 109540 actual=25 vs pred=99.99
+proposed_features:
+- action: add_feature
+  feature_name: recent_demand_is_zero
+  feature_type: sparsity_indicator
+  field_sources:
+  - ds
+  - store_code
+  - package_dish_code
+  construction: Add leakage-safe recent zero-demand indicators.
+  code_locations:
+  - src/lgb_package_to_dish_online_0319.py
+  validation_metrics:
+  - wape
+  - bias
+"""
+
+    hypothesis = generate_real_feature_hypothesis(
+        {"main_problem": "segment_overestimate", "evidence": ["bias evidence"]},
+        "rules",
+        FakeLLM(raw),
+    )
+
+    assert hypothesis["evidence"] == [
+        "Overall WAPE=0.70 and positive bias=0.17",
+        "low_target;overestimate;not_holiday: 14906 rows with actual_sum=0.0 but abs_error_sum=20120.8",
+        "Top badcase: store 109540 actual=25 vs pred=99.99",
+    ]
+
+
+def test_feature_hypothesis_normalizes_feature_level_yaml_mapping_evidence_items() -> None:
+    raw = """
+target_problem: package_granularity_high_wape_overestimation_dominant
+hypothesis: Recent zero-demand indicators may reduce overestimation.
+evidence:
+- overall_bias=0.17
+proposed_features:
+- action: add_feature
+  feature_name: recent_demand_is_zero
+  feature_type: sparsity_indicator
+  evidence:
+  - low_target;overestimate;not_holiday: zero-actual rows are frequently overpredicted
+  field_sources:
+  - ds
+  - store_code
+  - package_dish_code
+  construction: Add leakage-safe recent zero-demand indicators.
+  code_locations:
+  - src/lgb_package_to_dish_online_0319.py
+  validation_metrics:
+  - wape
+"""
+
+    hypothesis = generate_real_feature_hypothesis(
+        {"main_problem": "segment_overestimate", "evidence": ["bias evidence"]},
+        "rules",
+        FakeLLM(raw),
+    )
+
+    assert hypothesis["proposed_features"][0]["evidence"] == [
+        "low_target;overestimate;not_holiday: zero-actual rows are frequently overpredicted"
+    ]
+
+
 def test_feature_hypothesis_fails_when_llm_output_is_invalid() -> None:
     with pytest.raises(ValueError):
         generate_feature_hypothesis(

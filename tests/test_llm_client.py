@@ -31,6 +31,20 @@ class FakeStreamResponse:
         yield from lines
 
 
+class FakeUtf8StreamResponse:
+    def raise_for_status(self) -> None:
+        return None
+
+    def iter_lines(self, decode_unicode: bool = False):
+        assert decode_unicode is False
+        lines = [
+            'data: {"choices":[{"delta":{"content":"预测"}}]}'.encode("utf-8"),
+            'data: {"choices":[{"delta":{"content":"报告"}}]}'.encode("utf-8"),
+            b"data: [DONE]",
+        ]
+        yield from lines
+
+
 class FakeStatusResponse:
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
@@ -190,6 +204,19 @@ def test_llm_client_streams_openai_compatible_chunks(monkeypatch) -> None:
     assert result.timeout_seconds == (30, 900)
     assert calls[0]["stream"] is True
     assert calls[0]["json"]["stream"] is True
+
+
+def test_llm_client_streams_utf8_bytes_without_mojibake(monkeypatch) -> None:
+    def fake_post(url, headers, json, timeout, stream=False):
+        return FakeUtf8StreamResponse()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4-pro")
+    monkeypatch.setattr("comboscope.runtime.llm_client.requests.post", fake_post)
+
+    result = create_llm_client(provider="deepseek").complete_with_usage("system", "hello", stream=True)
+
+    assert result.content == "预测报告"
 
 
 def test_create_llm_client_can_switch_to_custom_openai_compatible_provider(monkeypatch) -> None:

@@ -22,7 +22,7 @@ def run_loop(
     experiment: Path | None,
     ask: str,
     max_trials: int,
-    model: str,
+    model: str | None,
     orchestrator: str,
     output: Path,
     llm_provider: str | None = None,

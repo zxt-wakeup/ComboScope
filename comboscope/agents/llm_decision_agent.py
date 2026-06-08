@@ -5,6 +5,8 @@ from typing import Any
 
 import yaml
 
+from comboscope.runtime.yaml_utils import append_yaml_output_contract, safe_load_yaml_mapping
+
 
 def select_best_trial(
     *,
@@ -24,8 +26,12 @@ def select_best_trial(
         allow_unicode=True,
         sort_keys=False,
     )
-    result = llm_client.complete_with_usage(
+    system_prompt, prompt = append_yaml_output_contract(
         "你是 ComboScope 多轮实验汇总器。只能根据已完成 trial 的结构化结果选择最佳 trial，不要重新定义指标口径。只返回 YAML。",
+        prompt,
+    )
+    result = llm_client.complete_with_usage(
+        system_prompt,
         prompt,
         agent="Agent2",
         step="SelectBestTrial",
@@ -33,10 +39,8 @@ def select_best_trial(
     if not result.content:
         return fallback
     try:
-        parsed = yaml.safe_load(result.content) or {}
-    except Exception:
-        return fallback
-    if not isinstance(parsed, dict):
+        parsed = safe_load_yaml_mapping(result.content, agent="Agent2", step="SelectBestTrial")
+    except ValueError:
         return fallback
     known_ids = {str(row.get("trial_id")) for row in history}
     best_trial_id = str(parsed.get("best_trial_id", fallback["best_trial_id"]))

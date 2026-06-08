@@ -39,13 +39,13 @@ class LLMClient:
         model: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
-        temperature: float | None = None,
+        temperature: float = 1.0,
     ):
         self.provider = _normalize_provider(provider)
         self.api_key = api_key or _env_value(self.provider, "API_KEY")
         self.base_url = (base_url or _env_value(self.provider, "BASE_URL") or _default_base_url(self.provider)).rstrip("/")
         self.model = _resolve_model(self.provider, model)
-        self.temperature = _llm_temperature() if temperature is None else temperature
+        self.temperature = temperature
         self.last_call: LLMCallResult | None = None
         self.call_results: list[LLMCallResult] = []
 
@@ -187,7 +187,7 @@ class DoubaoClient(LLMClient):
 
 def create_llm_client(provider: str | None = None, model: str | None = None) -> LLMClient:
     _load_dotenv_once()
-    resolved_provider = provider or os.environ.get("COMBOSCOPE_LLM_PROVIDER") or _provider_from_model(model) or "doubao"
+    resolved_provider = provider or _provider_from_model(model) or os.environ.get("COMBOSCOPE_LLM_PROVIDER") or "doubao"
     return LLMClient(provider=resolved_provider, model=None if model == resolved_provider else model)
 
 
@@ -263,10 +263,6 @@ def _llm_retry_backoff_seconds(attempt_index: int) -> float:
     return min(delay, max_backoff)
 
 
-def _llm_temperature() -> float:
-    return _env_float("COMBOSCOPE_LLM_TEMPERATURE", 0.2)
-
-
 def _env_int(key: str, default: int) -> int:
     value = os.environ.get(key)
     if value is None or value.strip() == "":
@@ -326,10 +322,10 @@ def _usage_from_response(data: dict[str, Any], system_prompt: str, user_prompt: 
 def _content_from_stream_response(response: Any) -> tuple[str, dict[str, Any]]:
     chunks: list[str] = []
     final_data: dict[str, Any] = {}
-    for raw_line in response.iter_lines(decode_unicode=True):
+    for raw_line in response.iter_lines(decode_unicode=False):
         if not raw_line:
             continue
-        line = str(raw_line).strip()
+        line = _decode_stream_line(raw_line).strip()
         if line.startswith("data:"):
             line = line[len("data:") :].strip()
         if line == "[DONE]":
@@ -353,6 +349,12 @@ def _content_from_stream_response(response: Any) -> tuple[str, dict[str, Any]]:
     if not final_data:
         final_data = {"choices": [{"message": {"content": content}}]}
     return content, final_data
+
+
+def _decode_stream_line(raw_line: Any) -> str:
+    if isinstance(raw_line, bytes):
+        return raw_line.decode("utf-8", errors="replace")
+    return str(raw_line)
 
 
 def json_loads(text: str) -> dict[str, Any]:
