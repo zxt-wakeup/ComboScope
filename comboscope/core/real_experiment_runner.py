@@ -120,7 +120,7 @@ def run_real_experiment(
         llm_client,
     )
     train_command_normalizations.extend(logged_eval_time_normalizations)
-    feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+    feature_audit = _audit_feature_application(plan, dirs["code"], wrapper, train_command=train_command)
     _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
     modification_status = _code_modification_status_fields(dirs["code"])
     command_validation_error = _train_command_validation_error(train_command, wrapper, manifest)
@@ -160,7 +160,7 @@ def run_real_experiment(
                 llm_client,
             )
             train_command_normalizations.extend(logged_eval_time_normalizations)
-            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper, train_command=train_command)
             _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
             modification_status = _code_modification_status_fields(dirs["code"])
             command_validation_error = _train_command_validation_error(train_command, wrapper, manifest)
@@ -300,7 +300,7 @@ def run_real_experiment(
                 execution_plan,
                 normalizations_out=train_command_normalizations,
             )
-            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper, train_command=train_command)
             _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
             modification_status = _code_modification_status_fields(dirs["code"])
         status = _run_agent2_backtest_once(
@@ -337,7 +337,7 @@ def run_real_experiment(
             repair_attempt_index=attempt_index,
         )
         if repair.get("code_generation_success") is not True:
-            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper)
+            feature_audit = _audit_feature_application(plan, dirs["code"], wrapper, train_command=train_command)
             _update_code_modification_runtime_fields(dirs["code"], train_command, feature_audit, train_command_normalizations)
             modification_status = _code_modification_status_fields(dirs["code"])
             status.update(
@@ -2637,7 +2637,12 @@ def _trial_dirs(trial: Path) -> dict[str, Path]:
     return dirs
 
 
-def _audit_feature_application(plan: dict[str, Any], code_dir: Path, wrapper: Path) -> dict[str, Any]:
+def _audit_feature_application(
+    plan: dict[str, Any],
+    code_dir: Path,
+    wrapper: Path,
+    train_command: list[str] | None = None,
+) -> dict[str, Any]:
     audit_path = code_dir / "agent2_feature_application_audit.yaml"
     changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
     code_files = sorted(path for path in code_dir.glob("*.py") if path.is_file())
@@ -2657,9 +2662,12 @@ def _audit_feature_application(plan: dict[str, Any], code_dir: Path, wrapper: Pa
         audit_path.write_text(yaml.safe_dump(audit, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return audit
 
-    features = [_audit_single_feature_application(change, code_files, wrapper) for change in changes]
-    for feature in features:
+    features = []
+    for change in changes:
+        feature = _audit_single_feature_application(change, code_files, wrapper)
         _attach_entrypoint_reachability(feature, wrapper, code_files)
+        _attach_feature_activation_checks(change, feature, wrapper, code_files, train_command)
+        features.append(feature)
     success = all(bool(item.get("applied")) for item in features)
     modified_files = modification.get("modified_files", []) or []
     cli_only_variation = modification.get("accepted_schema") in {"train_command_args", "existing_code_feature"} or modification.get("source") == "plan_cli_args"
@@ -2761,6 +2769,7 @@ def _audit_single_feature_application(change: dict[str, Any], code_files: list[P
     tokens = _change_feature_tokens(change)
     for path in code_files:
         evidence.extend(_feature_token_evidence(path, tokens))
+        evidence.extend(_declared_feature_column_evidence(path, _declared_feature_columns(change)))
         evidence.extend(_structured_feature_evidence(change, path))
 
     evidence = _dedupe_evidence(evidence)
@@ -2787,6 +2796,7 @@ def _audit_single_feature_application(change: dict[str, Any], code_files: list[P
         "cli_contract_success": cli_contract_success,
         "unparsed_cli_args": unparsed_cli_args,
         "unconsumed_cli_dests": unconsumed_cli_dests,
+        "declared_feature_columns": _declared_feature_columns(change),
         "applied": applied,
         "evidence": evidence,
         "failure_reason": failure_reason,
@@ -2814,6 +2824,633 @@ def _attach_entrypoint_reachability(feature: dict[str, Any], wrapper: Path, code
     if not reachability.get("reachable", False):
         feature["applied"] = False
         feature["failure_reason"] = "feature evidence exists but is not reachable from train.py entrypoint import/call chain"
+
+
+def _attach_feature_activation_checks(
+    change: dict[str, Any],
+    feature: dict[str, Any],
+    wrapper: Path,
+    code_files: list[Path],
+    train_command: list[str] | None,
+) -> None:
+    declared_columns = _declared_feature_column_application(change, feature, wrapper, code_files, train_command)
+    if declared_columns:
+        feature["declared_feature_column_application"] = declared_columns
+        if not declared_columns.get("success", False):
+            feature["applied"] = False
+            feature["failure_category"] = "declared_feature_columns_missing"
+            feature["failure_reason"] = (
+                "declared feature columns are missing, unreachable, disabled, or not included in model feature columns"
+            )
+            return
+
+    if not feature.get("applied"):
+        return
+
+    conditional_wiring = _conditional_cli_dependency_wiring(feature, wrapper, code_files)
+    if conditional_wiring:
+        feature["conditional_cli_wiring"] = conditional_wiring
+        if not conditional_wiring.get("success", False):
+            feature["applied"] = False
+            feature["failure_category"] = "conditional_cli_not_wired"
+            feature["failure_reason"] = (
+                "feature CLI args are consumed in dependency code but not passed through train.py call sites"
+            )
+            return
+
+    if not _change_requires_guardrail_activation(change, feature):
+        return
+    cli_guardrail_activation = _feature_guardrail_cli_activation_status(feature)
+    if cli_guardrail_activation.get("active"):
+        feature["guardrail_activation"] = cli_guardrail_activation
+        return
+    guardrail_activation = _guardrail_activation_status(wrapper, train_command)
+    feature["guardrail_activation"] = guardrail_activation
+    if not guardrail_activation.get("active", False):
+        feature["applied"] = False
+        feature["failure_category"] = "guardrail_not_activated"
+        feature["failure_reason"] = (
+            "guardrail feature evidence exists but trend_guardrail is not activated by train_command or argparse default"
+        )
+
+
+def _declared_feature_column_application(
+    change: dict[str, Any],
+    feature: dict[str, Any],
+    wrapper: Path,
+    code_files: list[Path],
+    train_command: list[str] | None,
+) -> dict[str, Any] | None:
+    columns = [str(item) for item in feature.get("declared_feature_columns", []) or [] if str(item)]
+    if not columns:
+        return None
+    require_feature_cols = _change_requires_feature_cols_integration(change)
+    statuses: list[dict[str, Any]] = []
+    for column in columns:
+        evidence = [
+            item
+            for item in feature.get("evidence", []) or []
+            if isinstance(item, dict)
+            and item.get("kind") == "declared_feature_column_constructed"
+            and item.get("declared_feature_column") == column
+        ]
+        reachability = (
+            _entrypoint_reachability_for_evidence(evidence, wrapper, code_files)
+            if evidence
+            else {"reachable": False, "mode": "missing_declared_feature_column"}
+        )
+        activation = _declared_feature_column_activation_status(wrapper, evidence, train_command)
+        feature_cols = (
+            _declared_feature_column_model_input_status(code_files, column)
+            if require_feature_cols
+            else {"active": True, "source": "not_required"}
+        )
+        statuses.append(
+            {
+                "column": column,
+                "constructed": bool(evidence),
+                "evidence": evidence,
+                "reachable": bool(reachability.get("reachable", False)),
+                "reachability": reachability,
+                "activation": activation,
+                "feature_cols": feature_cols,
+                "success": bool(evidence)
+                and bool(reachability.get("reachable", False))
+                and bool(activation.get("active", False))
+                and bool(feature_cols.get("active", False)),
+            }
+        )
+    return {
+        "success": all(item.get("success", False) for item in statuses),
+        "require_feature_cols": require_feature_cols,
+        "columns": statuses,
+    }
+
+
+def _change_requires_feature_cols_integration(change: dict[str, Any]) -> bool:
+    text = str(change.get("construction") or "").lower()
+    return "feature_cols" in text or "model input" in text or "model-input" in text
+
+
+def _declared_feature_column_activation_status(
+    wrapper: Path,
+    evidence: list[dict[str, Any]],
+    train_command: list[str] | None,
+) -> dict[str, Any]:
+    wrapper_resolved = wrapper.resolve()
+    inactive_call_sites: list[dict[str, Any]] = []
+    checked: list[dict[str, Any]] = []
+    for item in evidence:
+        path = Path(str(item.get("path") or "")).resolve()
+        if path != wrapper_resolved:
+            continue
+        function_name = str(item.get("function") or "")
+        if not function_name or function_name in {"main", "run_online_pipeline", "train_backtest_and_refit_model", "build_features"}:
+            continue
+        call_sites = _wrapper_function_activation_call_sites(wrapper, function_name, train_command)
+        checked.append({"function": function_name, "call_sites": call_sites})
+        if call_sites and any(site.get("active") for site in call_sites):
+            return {"active": True, "source": "active_wrapper_call_site", "checked": checked}
+        inactive_call_sites.extend(call_sites)
+    if inactive_call_sites:
+        return {"active": False, "source": "inactive_wrapper_call_site", "checked": checked}
+    return {"active": True, "source": "no_inactive_gate_detected", "checked": checked}
+
+
+def _wrapper_function_activation_call_sites(
+    wrapper: Path,
+    function_name: str,
+    train_command: list[str] | None,
+) -> list[dict[str, Any]]:
+    try:
+        source_text = wrapper.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return []
+    call_sites: list[dict[str, Any]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.condition_stack: list[ast.AST] = []
+            self.function_stack: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.generic_visit(node)
+            self.function_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.generic_visit(node)
+            self.function_stack.pop()
+
+        def visit_If(self, node: ast.If) -> None:  # noqa: N802
+            self.condition_stack.append(node.test)
+            for child in node.body:
+                self.visit(child)
+            self.condition_stack.pop()
+            if node.orelse:
+                self.condition_stack.append(ast.UnaryOp(op=ast.Not(), operand=node.test))
+                for child in node.orelse:
+                    self.visit(child)
+                self.condition_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+            if _call_name(node.func).split(".")[-1] == function_name:
+                conditions = [
+                    _condition_activation_status(source_text, train_command or [], condition)
+                    for condition in self.condition_stack
+                ]
+                call_sites.append(
+                    {
+                        "path": wrapper.name,
+                        "line": int(getattr(node, "lineno", 0) or 0),
+                        "function": self.function_stack[-1] if self.function_stack else "",
+                        "conditions": conditions,
+                        "active": all(item.get("active", True) for item in conditions),
+                    }
+                )
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return call_sites
+
+
+def _condition_activation_status(source_text: str, command: list[str], node: ast.AST) -> dict[str, Any]:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        nested = _condition_activation_status(source_text, command, node.operand)
+        if nested.get("active") is None:
+            return nested
+        return {**nested, "active": not bool(nested.get("active")), "negated": not bool(nested.get("negated", False))}
+    if isinstance(node, ast.BoolOp):
+        parts = [_condition_activation_status(source_text, command, item) for item in node.values]
+        if isinstance(node.op, ast.And):
+            return {"active": all(item.get("active", True) for item in parts), "source": "and", "parts": parts}
+        if isinstance(node.op, ast.Or):
+            return {"active": any(item.get("active", False) for item in parts), "source": "or", "parts": parts}
+    dest = _condition_args_dest(node)
+    if dest:
+        value = _effective_arg_value_for_command(source_text, command, dest)
+        return {"active": _truthy_arg_value(value), "source": "args_condition", "dest": dest, "value": value}
+    return {"active": True, "source": "unresolved_condition", "snippet": _node_snippet(node)}
+
+
+def _condition_args_dest(node: ast.AST) -> str:
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "args":
+        return node.attr
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "args"
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        return node.args[1].value
+    return ""
+
+
+def _effective_arg_value_for_command(source_text: str, command: list[str], dest: str) -> Any:
+    command_value = _command_value_for_arg_dest(command, source_text, dest)
+    if command_value is not None:
+        return command_value
+    preset_value = _preset_arg_value_for_command(source_text, command, dest)
+    if preset_value is not None:
+        return preset_value
+    return _argparse_effective_default_for_dest(source_text, dest)
+
+
+def _preset_arg_value_for_command(source_text: str, command: list[str], dest: str) -> Any | None:
+    experiment_value = _command_value_for_arg_dest(command, source_text, "experiment")
+    if experiment_value is None:
+        return None
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if "preset" not in node.name:
+            continue
+        value = _preset_branch_assignment(node.body, str(experiment_value), dest)
+        if value is not None:
+            return value
+    return None
+
+
+def _preset_branch_assignment(statements: list[ast.stmt], experiment_value: str, dest: str) -> Any | None:
+    found: Any | None = None
+    for statement in statements:
+        if isinstance(statement, ast.Assign):
+            assigned = _args_assignment_value(statement, dest)
+            if assigned is not None:
+                found = assigned
+        elif isinstance(statement, ast.If):
+            branch_value = _experiment_condition_value(statement.test, experiment_value)
+            if branch_value is True:
+                assigned = _preset_branch_assignment(statement.body, experiment_value, dest)
+                if assigned is not None:
+                    found = assigned
+                if _statements_contain_return(statement.body):
+                    return found
+            elif branch_value is False:
+                assigned = _preset_branch_assignment(statement.orelse, experiment_value, dest)
+                if assigned is not None:
+                    found = assigned
+                if _statements_contain_return(statement.orelse):
+                    return found
+    return found
+
+
+def _statements_contain_return(statements: list[ast.stmt]) -> bool:
+    return any(isinstance(node, ast.Return) for statement in statements for node in ast.walk(statement))
+
+
+def _args_assignment_value(statement: ast.Assign, dest: str) -> Any | None:
+    for target in statement.targets:
+        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "args" and target.attr == dest:
+            try:
+                return ast.literal_eval(statement.value)
+            except Exception:
+                return _node_snippet(statement.value)
+    return None
+
+
+def _experiment_condition_value(node: ast.AST, experiment_value: str) -> bool | None:
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+        return None
+    left = node.left
+    right = node.comparators[0]
+    if not (
+        isinstance(left, ast.Attribute)
+        and isinstance(left.value, ast.Name)
+        and left.value.id == "args"
+        and left.attr == "experiment"
+        and isinstance(right, ast.Constant)
+    ):
+        return None
+    expected = str(right.value)
+    if isinstance(node.ops[0], ast.Eq):
+        return experiment_value == expected
+    if isinstance(node.ops[0], ast.NotEq):
+        return experiment_value != expected
+    return None
+
+
+def _argparse_effective_default_for_dest(source_text: str, dest: str) -> Any | None:
+    flags = _argparse_command_spec(source_text).get("flags", {}) or {}
+    for spec in flags.values():
+        if spec.get("dest") != dest:
+            continue
+        default = spec.get("default")
+        if default is not None:
+            return default
+        action = str(spec.get("action") or "")
+        if action == "store_true":
+            return False
+        if action == "store_false":
+            return True
+    return None
+
+
+def _truthy_arg_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in {"", "0", "false", "none", "no", "off"}
+
+
+def _declared_feature_column_model_input_status(code_files: list[Path], column: str) -> dict[str, Any]:
+    for path in code_files:
+        status = _feature_cols_includes_column(path, column)
+        if status.get("active"):
+            return status
+    return {"active": False, "source": "feature_cols_not_found", "column": column}
+
+
+def _feature_cols_includes_column(path: Path, column: str) -> dict[str, Any]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return {"active": False, "source": "syntax_error", "path": path.name, "column": column}
+    lowered = column.lower()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "feature_cols" for target in node.targets):
+            if _expr_collection_contains_string(node.value, lowered):
+                return {"active": True, "source": "explicit_feature_cols", "path": path.name, "column": column}
+            if _expr_uses_dataframe_columns(node.value):
+                return {"active": True, "source": "dataframe_columns_feature_cols", "path": path.name, "column": column}
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if not isinstance(node.func.value, ast.Name) or node.func.value.id != "feature_cols":
+                continue
+            if node.func.attr == "append" and node.args and _expr_collection_contains_string(node.args[0], lowered):
+                return {"active": True, "source": "feature_cols_append", "path": path.name, "column": column}
+            if node.func.attr == "extend" and node.args and _expr_collection_contains_string(node.args[0], lowered):
+                return {"active": True, "source": "feature_cols_extend", "path": path.name, "column": column}
+    return {"active": False, "source": "feature_cols_not_found", "path": path.name, "column": column}
+
+
+def _expr_collection_contains_string(node: ast.AST, lowered: str) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.lower() == lowered
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_collection_contains_string(item, lowered) for item in node.elts)
+    return False
+
+
+def _expr_uses_dataframe_columns(node: ast.AST) -> bool:
+    if isinstance(node, ast.ListComp):
+        return any(_expr_uses_dataframe_columns(generator.iter) for generator in node.generators)
+    if isinstance(node, ast.Call) and node.args:
+        return any(_expr_uses_dataframe_columns(arg) for arg in node.args)
+    if isinstance(node, ast.Attribute) and node.attr == "columns":
+        return True
+    return any(_expr_uses_dataframe_columns(child) for child in ast.iter_child_nodes(node))
+
+
+def _conditional_cli_dependency_wiring(
+    feature: dict[str, Any],
+    wrapper: Path,
+    code_files: list[Path],
+) -> dict[str, Any] | None:
+    if not feature.get("cli_args"):
+        return None
+    cli_evidence = [
+        item
+        for item in feature.get("evidence", []) or []
+        if isinstance(item, dict) and item.get("kind") == "cli_arg_consumed"
+    ]
+    if not cli_evidence:
+        return None
+    wrapper_resolved = wrapper.resolve()
+    code_by_resolved = {path.resolve(): path for path in code_files if path.exists()}
+    checked: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in cli_evidence:
+        evidence_path = Path(str(item.get("path") or "")).resolve()
+        if evidence_path == wrapper_resolved:
+            continue
+        dependency = code_by_resolved.get(evidence_path)
+        if dependency is None:
+            continue
+        function_name = str(item.get("function") or "") or _function_name_at_line(dependency, int(item.get("line", 0) or 0))
+        if not function_name:
+            continue
+        key = (dependency.resolve().as_posix(), function_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        call_sites = _wrapper_dependency_function_call_sites(wrapper, dependency, function_name)
+        checked.append({"path": dependency.name, "function": function_name, "call_sites": call_sites})
+        if not call_sites:
+            missing.append(
+                {
+                    "path": dependency.name,
+                    "function": function_name,
+                    "reason": "no direct train.py call site found to verify args pass-through",
+                }
+            )
+            continue
+        missing.extend(call for call in call_sites if not call.get("passes_args"))
+    if not checked:
+        return None
+    return {"success": not missing, "checked": checked, "missing_args_call_sites": missing}
+
+
+def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, function_name: str) -> list[dict[str, Any]]:
+    try:
+        wrapper_tree = ast.parse(wrapper.read_text(encoding="utf-8", errors="ignore"))
+        dependency_tree = ast.parse(dependency.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return []
+    dependency_module = dependency.stem
+    dependency_functions = {
+        node.name
+        for node in ast.walk(dependency_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    imported_symbols: dict[str, str] = {}
+    module_aliases: set[str] = set()
+    wildcard_import = False
+    for node in ast.walk(wrapper_tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == dependency_module:
+            for alias in node.names:
+                if alias.name == "*":
+                    wildcard_import = True
+                    continue
+                imported_symbols[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[-1] == dependency_module:
+                    module_aliases.add(alias.asname or alias.name.split(".")[-1])
+
+    arg_index = _function_param_index(dependency_tree, function_name, "args")
+    call_sites: list[dict[str, Any]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.function_stack: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.generic_visit(node)
+            self.function_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.generic_visit(node)
+            self.function_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+            if _wrapper_call_targets_dependency_function(
+                node,
+                function_name,
+                dependency_functions,
+                imported_symbols,
+                module_aliases,
+                wildcard_import,
+            ):
+                call_sites.append(
+                    {
+                        "path": wrapper.name,
+                        "line": int(getattr(node, "lineno", 0) or 0),
+                        "function": self.function_stack[-1] if self.function_stack else "",
+                        "snippet": _node_snippet(node.func),
+                        "passes_args": _call_passes_args_object(node, arg_index),
+                    }
+                )
+            self.generic_visit(node)
+
+    Visitor().visit(wrapper_tree)
+    return call_sites
+
+
+def _wrapper_call_targets_dependency_function(
+    node: ast.Call,
+    function_name: str,
+    dependency_functions: set[str],
+    imported_symbols: dict[str, str],
+    module_aliases: set[str],
+    wildcard_import: bool,
+) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        if imported_symbols.get(func.id) == function_name:
+            return True
+        return wildcard_import and func.id == function_name and func.id in dependency_functions
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in module_aliases:
+        return func.attr == function_name
+    return False
+
+
+def _function_param_index(tree: ast.AST, function_name: str, param_name: str) -> int | None:
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != function_name:
+            continue
+        params = [arg.arg for arg in node.args.args]
+        if param_name in params:
+            return params.index(param_name)
+    return None
+
+
+def _call_passes_args_object(node: ast.Call, arg_index: int | None) -> bool:
+    for keyword in node.keywords:
+        if keyword.arg == "args":
+            return True
+    if arg_index is None:
+        return False
+    return len(node.args) > arg_index and isinstance(node.args[arg_index], ast.Name) and node.args[arg_index].id == "args"
+
+
+def _change_requires_guardrail_activation(change: dict[str, Any], feature: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(change.get(key) or "")
+        for key in ("feature_name", "feature_type", "construction")
+    ).lower()
+    if "guardrail" not in text and "zero_demand_guardrail" not in text:
+        return False
+    guardrail_evidence = [
+        item
+        for item in feature.get("evidence", []) or []
+        if isinstance(item, dict)
+        and (
+            item.get("kind") == "zero_demand_guardrail_consumed"
+            or "guardrail" in str(item.get("snippet") or "").lower()
+        )
+    ]
+    return bool(guardrail_evidence)
+
+
+def _guardrail_activation_status(wrapper: Path, train_command: list[str] | None) -> dict[str, Any]:
+    source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
+    command_value = _command_value_for_arg_dest(train_command or [], source_text, "trend_guardrail")
+    if command_value is not None:
+        return {
+            "active": _guardrail_value_active(command_value),
+            "source": "train_command",
+            "value": command_value,
+        }
+    default_value = _argparse_default_for_dest(source_text, "trend_guardrail")
+    if default_value is not None:
+        return {
+            "active": _guardrail_value_active(str(default_value)),
+            "source": "argparse_default",
+            "value": str(default_value),
+        }
+    return {"active": False, "source": "missing", "value": ""}
+
+
+def _feature_guardrail_cli_activation_status(feature: dict[str, Any]) -> dict[str, Any]:
+    flags = [
+        str(item)
+        for item in feature.get("cli_args", []) or []
+        if str(item).startswith("--") and "guardrail" in str(item).lower()
+    ]
+    enabled_flags = [flag for flag in flags if not flag.startswith("--no-")]
+    reachability = feature.get("cli_consumption_reachability") or {}
+    if enabled_flags and feature.get("cli_contract_success") and reachability.get("reachable", False):
+        return {"active": True, "source": "feature_cli_args", "value": " ".join(enabled_flags)}
+    return {"active": False, "source": "feature_cli_args", "value": " ".join(flags)}
+
+
+def _command_value_for_arg_dest(command: list[str], source_text: str, dest: str) -> str | None:
+    if not command:
+        return None
+    flags_by_dest = {
+        flag
+        for flag, spec in (_argparse_command_spec(source_text).get("flags", {}) or {}).items()
+        if spec.get("dest") == dest
+    }
+    if not flags_by_dest:
+        flags_by_dest = {"--" + dest, "--" + dest.replace("_", "-")}
+    index = 0
+    while index < len(command):
+        token = str(command[index])
+        flag = token.split("=", 1)[0] if token.startswith("--") else token
+        if flag not in flags_by_dest:
+            index += 1
+            continue
+        if "=" in token:
+            return token.split("=", 1)[1]
+        if index + 1 < len(command) and not str(command[index + 1]).startswith("--"):
+            return str(command[index + 1])
+        return "true"
+    return None
+
+
+def _argparse_default_for_dest(source_text: str, dest: str) -> Any | None:
+    flags = _argparse_command_spec(source_text).get("flags", {}) or {}
+    for spec in flags.values():
+        if spec.get("dest") == dest:
+            return spec.get("default")
+    return None
+
+
+def _guardrail_value_active(value: str) -> bool:
+    return str(value).strip().lower() not in {"", "none", "false", "0", "off", "no"}
 
 
 def _entrypoint_reachability_for_evidence(evidence: list[dict[str, Any]], wrapper: Path, code_files: list[Path]) -> dict[str, Any]:
@@ -2952,8 +3589,79 @@ def _feature_cli_dest_names(cli_args: list[str]) -> list[str]:
     return list(dict.fromkeys(dests))
 
 
+_DECLARED_FEATURE_COLUMN_STOPWORDS = {
+    "args",
+    "data",
+    "date",
+    "date_col",
+    "df",
+    "feature_col",
+    "feature_cols",
+    "group_cols",
+    "id_cols",
+    "label_col",
+    "model",
+    "output_dir",
+    "prediction",
+    "row",
+    "rows",
+    "split",
+    "target_col",
+    "train_command",
+}
+
+
+def _declared_feature_columns(change: dict[str, Any]) -> list[str]:
+    construction = str(change.get("construction") or "")
+    if not construction:
+        return []
+    source_fields = {str(item).strip().lower() for item in change.get("field_sources", []) or [] if str(item).strip()}
+    candidates: list[str] = []
+    patterns = [
+        r"(?m)^\s*[-*]\s*([A-Za-z_][A-Za-z0-9_]{2,})\s*:",
+        r"\b(?:set|create|compute|derive|add|include)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b",
+        r"[`'\"]([A-Za-z_][A-Za-z0-9_]{2,})[`'\"]",
+    ]
+    for pattern in patterns:
+        for match in re.finditer(pattern, construction):
+            candidates.append(match.group(1))
+    declared: list[str] = []
+    for candidate in candidates:
+        token = candidate.strip()
+        lowered = token.lower()
+        if not _is_declared_feature_column_candidate(lowered, source_fields):
+            continue
+        declared.append(token)
+    return list(dict.fromkeys(declared))
+
+
+def _is_declared_feature_column_candidate(token: str, source_fields: set[str]) -> bool:
+    if "_" not in token:
+        return False
+    if token in source_fields or token in _DECLARED_FEATURE_COLUMN_STOPWORDS:
+        return False
+    if token.endswith("_col") or token.endswith("_cols"):
+        return False
+    helper_prefixes = (
+        "add_",
+        "apply_",
+        "build_",
+        "create_",
+        "encode_",
+        "fetch_",
+        "generate_",
+        "infer_",
+        "load_",
+        "parse_",
+        "run_",
+        "train_",
+    )
+    return not token.startswith(helper_prefixes)
+
+
 def _change_feature_tokens(change: dict[str, Any]) -> list[str]:
     tokens = _feature_code_tokens(str(change.get("feature_name") or ""))
+    tokens.extend(_declared_feature_columns(change))
     for key in ("feature_slug", "feature_type"):
         token = str(change.get(key) or "").strip()
         if token:
@@ -3159,6 +3867,97 @@ def _feature_token_evidence(path: Path, tokens: list[str]) -> list[dict[str, Any
     visitor = Visitor()
     visitor.visit(tree)
     return visitor.evidence
+
+
+def _declared_feature_column_evidence(path: Path, columns: list[str]) -> list[dict[str, Any]]:
+    if not columns:
+        return []
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return []
+    evidence: list[dict[str, Any]] = []
+    lowered_columns = {column.lower(): column for column in columns}
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.function_stack: list[str] = []
+            self.feature_column_vars_stack: list[set[str]] = [set()]
+            self.string_bindings_stack: list[dict[str, str]] = [{}]
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.feature_column_vars_stack.append(set())
+            self.string_bindings_stack.append({})
+            self.generic_visit(node)
+            self.string_bindings_stack.pop()
+            self.feature_column_vars_stack.pop()
+            self.function_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+            self.function_stack.append(node.name)
+            self.feature_column_vars_stack.append(set())
+            self.string_bindings_stack.append({})
+            self.generic_visit(node)
+            self.string_bindings_stack.pop()
+            self.feature_column_vars_stack.pop()
+            self.function_stack.pop()
+
+        def visit_Assign(self, node: ast.Assign) -> None:  # noqa: N802
+            for target in node.targets:
+                self._update_feature_column_binding(target, node.value)
+            for target in node.targets:
+                self._add_evidence_for_target(target, node.lineno)
+            self.generic_visit(node)
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:  # noqa: N802
+            if node.value is not None:
+                self._update_feature_column_binding(node.target, node.value)
+            self._add_evidence_for_target(node.target, node.lineno)
+            self.generic_visit(node)
+
+        def visit_AugAssign(self, node: ast.AugAssign) -> None:  # noqa: N802
+            self._add_evidence_for_target(node.target, node.lineno)
+            self.generic_visit(node)
+
+        def _feature_column_vars(self) -> set[str]:
+            return self.feature_column_vars_stack[-1]
+
+        def _string_bindings(self) -> dict[str, str]:
+            return self.string_bindings_stack[-1]
+
+        def _update_feature_column_binding(self, target: ast.AST, value: ast.AST) -> None:
+            if not isinstance(target, ast.Name):
+                return
+            bindings = self._string_bindings()
+            feature_vars = self._feature_column_vars()
+            pattern = _string_pattern_from_expr(value, bindings)
+            if pattern is not None:
+                bindings[target.id] = pattern
+            else:
+                bindings.pop(target.id, None)
+            if any(_expr_mentions_feature_token(value, [column], feature_vars, bindings) for column in lowered_columns):
+                feature_vars.add(target.id)
+            else:
+                feature_vars.discard(target.id)
+
+        def _add_evidence_for_target(self, target: ast.AST, line: int) -> None:
+            for lowered, column in lowered_columns.items():
+                if not _node_constructs_feature_column(
+                    target,
+                    [lowered],
+                    self._feature_column_vars(),
+                    self._string_bindings(),
+                ):
+                    continue
+                item = _evidence(path, line, _node_snippet(target))
+                item["kind"] = "declared_feature_column_constructed"
+                item["function"] = self.function_stack[-1] if self.function_stack else ""
+                item["declared_feature_column"] = column
+                evidence.append(item)
+
+    Visitor().visit(tree)
+    return evidence
 
 
 def _structured_feature_evidence(change: dict[str, Any], path: Path) -> list[dict[str, Any]]:
@@ -3524,9 +4323,12 @@ def _existing_feature_resolution(code_dir: Path, wrapper: Path, plan: dict[str, 
         requested_cli_args = _change_cli_args(change)
         feature = _audit_single_feature_application(change, code_files, wrapper)
         _attach_entrypoint_reachability(feature, wrapper, code_files)
+        _attach_feature_activation_checks(change, feature, wrapper, code_files, train_command=None)
         if feature.get("applied") and _feature_has_reachable_cli_consumption(feature):
             cli_features.append(feature)
             continue
+        if feature.get("failure_category") in {"conditional_cli_not_wired", "guardrail_not_activated"}:
+            return None
 
         if not requested_cli_args:
             return None
@@ -3535,6 +4337,7 @@ def _existing_feature_resolution(code_dir: Path, wrapper: Path, plan: dict[str, 
         existing_change.pop("cli_flag", None)
         existing_feature = _audit_single_feature_application(existing_change, code_files, wrapper)
         _attach_entrypoint_reachability(existing_feature, wrapper, code_files)
+        _attach_feature_activation_checks(existing_change, existing_feature, wrapper, code_files, train_command=None)
         if existing_feature.get("applied"):
             existing_feature["ignored_requested_cli_args"] = requested_cli_args
             always_on_features.append(existing_feature)
@@ -3630,7 +4433,18 @@ def _plan_can_run_as_cli_only_variation(plan: dict[str, Any], code_dir: Path, wr
             for dest in cli_dests:
                 if dest in snippet:
                     consumed.add(dest)
-    return set(cli_dests).issubset(consumed)
+    if not set(cli_dests).issubset(consumed):
+        return False
+    code_files = sorted(path for path in code_dir.glob("*.py") if path.is_file())
+    if wrapper.exists() and wrapper not in code_files:
+        code_files.insert(0, wrapper)
+    for change in [change for change in plan.get("changes", []) if isinstance(change, dict)]:
+        feature = _audit_single_feature_application(change, code_files, wrapper)
+        _attach_entrypoint_reachability(feature, wrapper, code_files)
+        _attach_feature_activation_checks(change, feature, wrapper, code_files, train_command=None)
+        if not feature.get("applied"):
+            return False
+    return True
 
 
 def _modify_trial_code_with_agent2(
@@ -3938,6 +4752,7 @@ def _existing_cli_fast_path(code_dir: Path, wrapper: Path, plan: dict[str, Any])
             return None
         feature = _audit_single_feature_application(change, code_files, wrapper)
         _attach_entrypoint_reachability(feature, wrapper, code_files)
+        _attach_feature_activation_checks(change, feature, wrapper, code_files, train_command=None)
         if not feature.get("applied"):
             return None
         if not any(item.get("kind") == "cli_arg_consumed" for item in feature.get("evidence", []) or []):
@@ -5138,6 +5953,8 @@ def _agent2_slice_codegen_prompt(
             "Implement every action in selected_feature_actions; ignore lower-priority candidate_experiments and extra suggested features.",
             "If selected_feature_actions contains multiple coordinated actions, wire all of them into the reachable training path or explain only through executable code evidence why a source-supported CLI action needs no code edit.",
             "If selected_feature_actions or agent2_execution_plan introduces a new CLI argument, either modify copied train.py so argparse defines and reachable training code consumes that argument, or return a corrected train_command that removes the unused argument and explain why the feature does not need a command switch.",
+            "If a feature CLI gates code inside a dependency function, train.py call sites must pass args=args into that dependency function; parsing the flag and consuming it only in util.py is not sufficient.",
+            "If a guardrail feature relies on apply_recent_trend_guardrail or similar helper code, ensure train_command or copied argparse/defaults activate the guardrail instead of leaving trend_guardrail as none.",
             "Do not leave train_command with unsupported argparse flags or missing values; value-taking flags must receive separate argv value tokens.",
             "Use existing function parameters such as label_col, target_col, date_col, id_cols, group_cols, or args instead of hardcoding evaluation-output column names when source code already provides these parameters.",
             "Do not map natural-language recommendations to broad function rewrites; make the smallest executable edit that implements the requested behavior.",
@@ -5145,6 +5962,7 @@ def _agent2_slice_codegen_prompt(
             "Do not modify original experiment source.",
             "The requested feature must be visible in executable code, not only COMBOSCOPE metadata.",
             "Feature columns should be assigned with a literal/audit-traceable name, e.g. feature_col = f'{feature_name}_...' then df[feature_col] = ...",
+            "If construction names explicit output columns, those exact columns must be constructed in reachable code and included before feature_cols/model input is built; similar old columns are not sufficient evidence.",
             "If adding a helper, ensure an existing training/feature path calls it.",
             "If adding a feature column, ensure it exists before feature_cols is returned or used by model training.",
             "If editing only util.py or another dependency, verify train.py imports and calls the changed function path.",
@@ -5220,6 +6038,9 @@ def _agent2_slice_repair_prompt(
             "If failure mentions evaluation_scope_modified, revert any change to split/evaluation windows/label/metric/output standardization and only edit feature/model-input code.",
             "If failure says evidence is not reachable from train.py, modify train.py or the dependency call chain so train.py imports and calls the changed path.",
             "If failure mentions feature CLI args are not parsed or not consumed, modify copied train.py parse_args and reachable training code, or remove the unused CLI from train_command if the feature is always-on by code.",
+            "If failure mentions dependency call sites or conditional CLI wiring, pass args=args from train.py into the dependency feature builder/helper that consumes the feature CLI.",
+            "If failure mentions guardrail activation, add a valid train_command value such as --trend_guardrail downtrend_clip or change the copied trial default/preset so the guardrail helper is not left at none.",
+            "If failure mentions declared feature columns, construct every named output column from the plan exactly, wire the helper through an active train.py path, and include the columns before feature_cols/model input is built.",
             "If repairing a train_command issue, you may return a corrected train_command list together with files/edits.",
             "If audit did not recognize a new feature column, use a direct or traceable column name containing the feature token, such as feature_col = f'{feature_name}_...' followed by df[feature_col] = ...",
             "If a helper was added, call it from an existing train or feature-building path.",
@@ -5285,6 +6106,23 @@ def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> 
             "Evaluation scope repair: restore source split/evaluation windows/train_eval_end/valid_days/test_days/"
             "label/metric/output standardization exactly, then implement only the requested feature/model-input change."
         )
+    if "conditional_cli_not_wired" in categories:
+        sections.append(
+            "Conditional CLI wiring repair: when a dependency function reads args.<feature_flag>, every train.py call site "
+            "for that dependency feature path must pass args=args, or the feature must be changed to an always-on path and "
+            "the unused CLI removed from train_command."
+        )
+    if "guardrail_not_activated" in categories:
+        sections.append(
+            "Guardrail activation repair: do not only call the guardrail helper; ensure train_command or copied argparse/"
+            "preset defaults activate a non-none guardrail mode such as --trend_guardrail downtrend_clip."
+        )
+    if "declared_feature_columns_missing" in categories:
+        sections.append(
+            "Declared feature column repair: when the plan construction names exact output columns, construct those exact "
+            "columns in reachable feature-building code, ensure the helper call is not disabled by the current train_command/"
+            "preset, and include the columns before feature_cols/model input is built. Existing related columns do not count."
+        )
     return _truncate("\n\n".join(sections), 5200)
 
 
@@ -5299,6 +6137,12 @@ def _agent2_category_repair_rules(failure_categories: list[str] | None = None) -
         rules.append("Add executable evidence through a real feature column/helper call or consumed CLI path.")
     if "evaluation_scope_modified" in categories:
         rules.append("Restore protected split/evaluation/label/metric/output code and edit only feature/model-input logic.")
+    if "conditional_cli_not_wired" in categories:
+        rules.append("Pass args=args from train.py into dependency feature-builder/helper call sites that consume feature CLI args.")
+    if "guardrail_not_activated" in categories:
+        rules.append("Activate guardrail mode via train_command or copied argparse/defaults; do not leave trend_guardrail as none.")
+    if "declared_feature_columns_missing" in categories:
+        rules.append("Construct every explicitly declared feature column and include it in the active feature_cols/model-input path.")
     return rules
 
 
@@ -5650,11 +6494,12 @@ def _normalized_rejections(stage_result: dict[str, Any]) -> list[dict[str, str]]
     for feature in audit.get("features", []) or []:
         if feature.get("applied"):
             continue
+        reason = str(feature.get("failure_reason") or "no executable evidence")
         normalized.append(
             {
                 "path": "",
-                "reason": str(feature.get("failure_reason") or "no executable evidence"),
-                "category": "no_executable_evidence",
+                "reason": reason,
+                "category": str(feature.get("failure_category") or "") or _failure_category_from_reason(reason),
             }
         )
     if not normalized and stage_result.get("failure_reason"):
@@ -5706,6 +6551,12 @@ def _failure_category_from_reason(reason: str) -> str:
         return "train_command_contract_error"
     if "evaluation scope" in lowered or "protected evaluation" in lowered or "protected argparse" in lowered:
         return "evaluation_scope_modified"
+    if "dependency code" in lowered and "not passed through train.py call sites" in lowered:
+        return "conditional_cli_not_wired"
+    if "guardrail" in lowered and "not activated" in lowered:
+        return "guardrail_not_activated"
+    if "declared feature columns" in lowered:
+        return "declared_feature_columns_missing"
     if "context_too_large" in lowered:
         return "context_too_large"
     if "prompt_budget_exceeded" in lowered:
@@ -5782,6 +6633,18 @@ def _required_corrections_for_failure(
         )
         if any("not reachable from train.py" in str(item.get("reason") or "") for item in normalized_rejections):
             corrections.append("Modify train.py or the dependency call chain so train.py imports and calls the changed feature path.")
+    if "conditional_cli_not_wired" in categories:
+        corrections.append(
+            "When dependency feature code consumes a feature CLI via args, modify train.py call sites to pass args=args into that dependency function."
+        )
+    if "guardrail_not_activated" in categories:
+        corrections.append(
+            "Activate the guardrail in the trial command or copied argparse defaults, for example --trend_guardrail downtrend_clip."
+        )
+    if "declared_feature_columns_missing" in categories:
+        corrections.append(
+            "Construct every explicitly declared output feature column, ensure its helper path is active for the current train_command/preset, and include it before feature_cols/model input is built."
+        )
     if "invalid_package" in categories or "invalid_yaml_package" in categories:
         corrections.append("Return a valid YAML mapping with edits or files; do not return Markdown or commentary.")
     if "context_too_large" in categories:
@@ -5918,6 +6781,12 @@ def _must_not_repeat_for_categories(categories: list[str]) -> list[str]:
         rules.append("Do not return files; return YAML edits with accepted edit types only.")
     if "no_executable_evidence" in categories:
         rules.append("Do not add metadata-only comments, unused helpers, unconsumed feature columns, or feature names only in comments.")
+    if "conditional_cli_not_wired" in categories:
+        rules.append("Do not leave feature CLI consumption only inside a dependency; train.py must pass args=args into that dependency call path.")
+    if "guardrail_not_activated" in categories:
+        rules.append("Do not leave guardrail helpers disabled by the default none mode.")
+    if "declared_feature_columns_missing" in categories:
+        rules.append("Do not satisfy the audit with old related columns; implement the exact declared output columns and active feature_cols wiring.")
     if "runtime_contract_error" in categories:
         rules.append("Do not call local helpers without their required parameters, especially date_col/label_col/id_cols-style feature builder arguments.")
     return rules
@@ -6078,7 +6947,13 @@ def _stage_agent2_code_package(
         yaml.safe_dump({"modified_files": sorted(modified_files)}, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
-    audit = _audit_feature_application(plan, staging_dir, staging_dir / wrapper.name)
+    package_train_command = package.get("train_command") if isinstance(package.get("train_command"), list) else None
+    audit = _audit_feature_application(
+        plan,
+        staging_dir,
+        staging_dir / wrapper.name,
+        train_command=[str(item) for item in package_train_command] if package_train_command else None,
+    )
     if not audit.get("success", False):
         return _attach_agent2_failure_context({
             "success": False,
@@ -7046,6 +7921,29 @@ def _update_code_modification_runtime_fields(
     if not record.get("command_contract_status"):
         record["command_contract_status"] = "valid"
     record["entrypoint_import_chain_checked"] = bool(feature_audit.get("entrypoint_import_chain_checked", False))
+    if not feature_audit.get("success", False):
+        stage_result = {
+            "audit": feature_audit,
+            "failure_reason": "feature application audit failed before training",
+        }
+        normalized = _normalized_rejections(stage_result)
+        categories = _failure_categories(stage_result, normalized)
+        existing_categories = [str(item) for item in record.get("failure_categories", []) or [] if item]
+        existing_rejections = [
+            item for item in record.get("normalized_rejections", []) or [] if isinstance(item, dict)
+        ]
+        record["code_generation_success"] = False
+        record["code_generation_failure_reason"] = (
+            record.get("code_generation_failure_reason")
+            or "feature application audit failed before training"
+        )
+        record["failure_categories"] = list(dict.fromkeys([*existing_categories, *categories]))
+        record["normalized_rejections"] = [*existing_rejections, *normalized]
+        record["required_corrections"] = _required_corrections_for_failure(
+            stage_result,
+            record["failure_categories"],
+            record["normalized_rejections"],
+        )
     modified_files = {str(item) for item in record.get("modified_files", []) or []}
     if "train.py" in modified_files and not record.get("train_py_changed_reason"):
         record["train_py_changed_reason"] = "Agent2 modified train.py to wire trial defaults, CLI/preset, or feature call path."
