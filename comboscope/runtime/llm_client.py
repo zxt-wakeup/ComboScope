@@ -29,6 +29,12 @@ class LLMCallResult:
     attempt_count: int = 0
     retry_count: int = 0
     retry_errors: list[str] = field(default_factory=list)
+    api_mode: str = ""
+    request_url: str = ""
+    response_status_code: int | None = None
+    response_url: str = ""
+    raw_response: dict[str, Any] | None = None
+    empty_content_reason: str = ""
 
 
 class LLMClient:
@@ -40,12 +46,14 @@ class LLMClient:
         api_key: str | None = None,
         base_url: str | None = None,
         temperature: float = 1.0,
+        api_mode: str | None = None,
     ):
         self.provider = _normalize_provider(provider)
         self.api_key = api_key or _env_value(self.provider, "API_KEY")
         self.base_url = (base_url or _env_value(self.provider, "BASE_URL") or _default_base_url(self.provider)).rstrip("/")
         self.model = _resolve_model(self.provider, model)
         self.temperature = temperature
+        self.api_mode = _resolve_api_mode(self.provider, self.model, api_mode)
         self.last_call: LLMCallResult | None = None
         self.call_results: list[LLMCallResult] = []
 
@@ -85,29 +93,29 @@ class LLMClient:
                 attempt_count=0,
                 retry_count=0,
                 retry_errors=[],
+                api_mode=self.api_mode,
             )
             self.last_call = result
             self.call_results.append(result)
             return result
-        messages: list[dict[str, str]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": user_prompt})
-        payload: dict[str, Any] = {"model": self.model, "messages": messages}
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        if stream:
-            payload["stream"] = True
-        if _deepseek_thinking_enabled(self.provider, self.model):
-            payload["thinking"] = {"type": _env_value(self.provider, "THINKING") or "enabled"}
-            payload["reasoning_effort"] = _env_value(self.provider, "REASONING_EFFORT") or "high"
-        else:
-            payload["temperature"] = self.temperature
+        payload = _build_payload(
+            self.provider,
+            self.model,
+            self.api_mode,
+            system_prompt,
+            user_prompt,
+            temperature=self.temperature,
+            stream=stream,
+            max_tokens=max_tokens,
+        )
         retry_limit = _llm_retry_limit()
         retry_errors: list[str] = []
         attempt_count = 0
+        request_url = f"{self.base_url}/{_api_path(self.api_mode)}"
         try:
             response = None
+            data: dict[str, Any] = {}
+            content = ""
             for attempt_index in range(1, retry_limit + 2):
                 attempt_count = attempt_index
                 try:
@@ -118,10 +126,15 @@ class LLMClient:
                     }
                     if stream:
                         request_kwargs["stream"] = True
-                    response = requests.post(f"{self.base_url}/chat/completions", **request_kwargs)
+                    response = requests.post(request_url, **request_kwargs)
                     response.raise_for_status()
-                    if stream:
+                    if stream and self.api_mode == "responses":
+                        content, data = _content_from_responses_stream_response(response)
+                    elif stream:
                         content, data = _content_from_stream_response(response)
+                    elif self.api_mode == "responses":
+                        data = response.json()
+                        content = _content_from_responses_response(data)
                     else:
                         data = response.json()
                         content = data["choices"][0]["message"]["content"]
@@ -134,6 +147,37 @@ class LLMClient:
             else:  # pragma: no cover - loop always breaks or raises.
                 raise RuntimeError("LLM request retry loop exited without a response")
             usage, estimated = _usage_from_response(data, system_prompt, user_prompt, content)
+            response_status_code = _response_status_code(response)
+            response_url = _response_url(response)
+            raw_response = _bounded_response_data(data)
+            if not content:
+                result = LLMCallResult(
+                    content="",
+                    model=self.model,
+                    agent=agent,
+                    step=step,
+                    duration_seconds=time.perf_counter() - started,
+                    usage=usage,
+                    estimated=estimated,
+                    available=True,
+                    success=False,
+                    summary=_summarize_call(system_prompt, user_prompt, ""),
+                    error="empty LLM response content",
+                    timeout_seconds=request_timeout,
+                    streaming_used=stream,
+                    attempt_count=attempt_count,
+                    retry_count=max(0, attempt_count - 1),
+                    retry_errors=retry_errors,
+                    api_mode=self.api_mode,
+                    request_url=request_url,
+                    response_status_code=response_status_code,
+                    response_url=response_url,
+                    raw_response=raw_response,
+                    empty_content_reason=_empty_content_reason(data, self.api_mode),
+                )
+                self.last_call = result
+                self.call_results.append(result)
+                return result
             result = LLMCallResult(
                 content=content,
                 model=self.model,
@@ -150,6 +194,11 @@ class LLMClient:
                 attempt_count=attempt_count,
                 retry_count=max(0, attempt_count - 1),
                 retry_errors=retry_errors,
+                api_mode=self.api_mode,
+                request_url=request_url,
+                response_status_code=response_status_code,
+                response_url=response_url,
+                raw_response=raw_response,
             )
         except Exception as exc:  # noqa: BLE001 - callers decide whether to fail fast after recording evidence.
             if attempt_count == 0:
@@ -171,6 +220,8 @@ class LLMClient:
                 attempt_count=attempt_count,
                 retry_count=max(0, attempt_count - 1),
                 retry_errors=retry_errors,
+                api_mode=self.api_mode,
+                request_url=request_url,
             )
         self.last_call = result
         self.call_results.append(result)
@@ -215,6 +266,87 @@ def _resolve_model(provider: str, model: str | None) -> str | None:
     if model and model != provider:
         return model
     return _env_value(provider, "MODEL") or _default_model(provider)
+
+
+def _resolve_api_mode(provider: str, model: str | None, api_mode: str | None = None) -> str:
+    configured = (
+        _normalize_api_mode(api_mode)
+        or _normalize_api_mode(os.environ.get("COMBOSCOPE_LLM_API_MODE"))
+        or _normalize_api_mode(_env_value(provider, "API_MODE"))
+        or _normalize_api_mode(os.environ.get("COMBOSCOPE_LLM_API"))
+        or _normalize_api_mode(_env_value(provider, "API"))
+    )
+    if configured:
+        return configured
+    if _prefers_responses_api(provider, model):
+        return "responses"
+    return "chat_completions"
+
+
+def _normalize_api_mode(value: str | None) -> str | None:
+    if not value:
+        return None
+    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized in {"response", "responses", "responses_api"}:
+        return "responses"
+    if normalized in {"chat", "chat_completion", "chat_completions", "chat_completions_api"}:
+        return "chat_completions"
+    return None
+
+
+def _prefers_responses_api(provider: str, model: str | None) -> bool:
+    normalized_model = (model or "").strip().lower()
+    return normalized_model.startswith("gpt-") or "codex" in normalized_model
+
+
+def _api_path(api_mode: str) -> str:
+    if api_mode == "responses":
+        return "responses"
+    return "chat/completions"
+
+
+def _build_payload(
+    provider: str,
+    model: str | None,
+    api_mode: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    temperature: float,
+    stream: bool,
+    max_tokens: int | None,
+) -> dict[str, Any]:
+    if api_mode == "responses":
+        payload: dict[str, Any] = {"model": model, "input": user_prompt}
+        if system_prompt:
+            payload["instructions"] = system_prompt
+        if max_tokens is not None:
+            payload["max_output_tokens"] = max_tokens
+        if stream:
+            payload["stream"] = True
+        if _should_send_temperature(provider, model):
+            payload["temperature"] = temperature
+        return payload
+
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    payload = {"model": model, "messages": messages}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if stream:
+        payload["stream"] = True
+    if _deepseek_thinking_enabled(provider, model):
+        payload["thinking"] = {"type": _env_value(provider, "THINKING") or "enabled"}
+        payload["reasoning_effort"] = _env_value(provider, "REASONING_EFFORT") or "high"
+    elif _should_send_temperature(provider, model):
+        payload["temperature"] = temperature
+    return payload
+
+
+def _should_send_temperature(provider: str, model: str | None) -> bool:
+    return not _deepseek_thinking_enabled(provider, model)
 
 
 def _env_value(provider: str, suffix: str) -> str | None:
@@ -310,13 +442,140 @@ def _exception_summary(exc: Exception) -> str:
 def _usage_from_response(data: dict[str, Any], system_prompt: str, user_prompt: str, content: str) -> tuple[dict[str, int], bool]:
     usage = data.get("usage")
     if isinstance(usage, dict):
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
+        prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
         total_tokens = int(usage.get("total_tokens") or prompt_tokens + completion_tokens)
         return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": total_tokens}, False
     prompt_tokens = _estimate_tokens(system_prompt + "\n" + user_prompt)
     completion_tokens = _estimate_tokens(content)
     return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}, True
+
+
+def _response_status_code(response: Any) -> int | None:
+    value = getattr(response, "status_code", None)
+    return int(value) if isinstance(value, int) else None
+
+
+def _response_url(response: Any) -> str:
+    value = getattr(response, "url", "")
+    return value if isinstance(value, str) else ""
+
+
+def _bounded_response_data(data: dict[str, Any]) -> dict[str, Any]:
+    return _bounded_value(data, max_string=4000, max_items=40, depth=0)
+
+
+def _bounded_value(value: Any, *, max_string: int, max_items: int, depth: int) -> Any:
+    if depth >= 6:
+        return "<truncated: depth>"
+    if isinstance(value, dict):
+        items = list(value.items())
+        bounded = {
+            str(key): _bounded_value(item, max_string=max_string, max_items=max_items, depth=depth + 1)
+            for key, item in items[:max_items]
+        }
+        if len(items) > max_items:
+            bounded["<truncated_items>"] = len(items) - max_items
+        return bounded
+    if isinstance(value, list):
+        bounded_list = [_bounded_value(item, max_string=max_string, max_items=max_items, depth=depth + 1) for item in value[:max_items]]
+        if len(value) > max_items:
+            bounded_list.append({"<truncated_items>": len(value) - max_items})
+        return bounded_list
+    if isinstance(value, str):
+        if len(value) <= max_string:
+            return value
+        return value[:max_string] + f"\n<truncated {len(value) - max_string} chars>"
+    return value
+
+
+def _empty_content_reason(data: dict[str, Any], api_mode: str) -> str:
+    if not data:
+        return f"{api_mode} response JSON was empty or unavailable"
+    if api_mode == "responses":
+        if isinstance(data.get("error"), dict) or isinstance(data.get("error"), str):
+            return "responses response contained error but no output text"
+        if data.get("output_text") == "":
+            return "responses output_text was empty"
+        if data.get("output") == []:
+            return "responses output list was empty"
+        return "responses response had no extractable output text"
+    return "chat completion response had no message content"
+
+
+def _content_from_responses_response(data: dict[str, Any]) -> str:
+    output_text = data.get("output_text")
+    if isinstance(output_text, str):
+        return output_text
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if isinstance(message, dict) and isinstance(message.get("content"), str):
+            return message["content"]
+    chunks: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if isinstance(text, str):
+            chunks.append(text)
+        content = item.get("content")
+        if isinstance(content, str):
+            chunks.append(content)
+            continue
+        if not isinstance(content, list):
+            continue
+        for content_item in content:
+            if not isinstance(content_item, dict):
+                continue
+            text = content_item.get("text")
+            if isinstance(text, str):
+                chunks.append(text)
+            elif isinstance(content_item.get("content"), str):
+                chunks.append(str(content_item["content"]))
+    return "".join(chunks)
+
+
+def _content_from_responses_stream_response(response: Any) -> tuple[str, dict[str, Any]]:
+    chunks: list[str] = []
+    final_data: dict[str, Any] = {}
+    completed_text: str | None = None
+    for raw_line in response.iter_lines(decode_unicode=False):
+        if not raw_line:
+            continue
+        line = _decode_stream_line(raw_line).strip()
+        if line.startswith("data:"):
+            line = line[len("data:") :].strip()
+        if line == "[DONE]":
+            break
+        try:
+            data = json_loads(line)
+        except Exception:
+            continue
+        event_type = str(data.get("type") or "")
+        if event_type == "response.completed" and isinstance(data.get("response"), dict):
+            final_data = data["response"]
+            continue
+        if isinstance(data.get("response"), dict):
+            final_data = data["response"]
+        if event_type == "response.output_text.done" and isinstance(data.get("text"), str):
+            completed_text = data["text"]
+            continue
+        delta = data.get("delta")
+        if event_type == "response.output_text.delta" and isinstance(delta, str):
+            chunks.append(delta)
+            continue
+        if not event_type and isinstance(delta, str):
+            chunks.append(delta)
+            continue
+        if not event_type and isinstance(data.get("text"), str) and not chunks:
+            completed_text = str(data["text"])
+    content = "".join(chunks)
+    if not final_data:
+        final_data = {"output_text": content or completed_text or ""}
+    elif not content:
+        content = completed_text or _content_from_responses_response(final_data)
+    return content, final_data
 
 
 def _content_from_stream_response(response: Any) -> tuple[str, dict[str, Any]]:

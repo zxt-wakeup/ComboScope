@@ -59,3 +59,38 @@ def test_agent_run_recorder_writes_error_report_on_failure(tmp_path: Path) -> No
     assert error["step"] == "RunExperiment"
     assert "boom" in error["error"]
     assert "需要人工介入" in text
+
+
+def test_agent_run_recorder_writes_raw_response_for_empty_llm_content(tmp_path: Path) -> None:
+    recorder = AgentRunRecorder(tmp_path)
+
+    recorder.record_llm_call(
+        LLMCallResult(
+            content="",
+            model="glm-5.1",
+            agent="Agent1",
+            step="SelectArtifacts",
+            duration_seconds=0.1,
+            usage={"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+            estimated=True,
+            available=True,
+            success=False,
+            summary="safe summary",
+            error="empty LLM response content",
+            api_mode="responses",
+            request_url="https://llm.example.com/v1/responses",
+            response_status_code=200,
+            raw_response={"output_text": "", "usage": {"input_tokens": 5, "output_tokens": 0}},
+            empty_content_reason="responses output_text was empty",
+        )
+    )
+
+    records = [json.loads(line) for line in (tmp_path / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    record = records[0]
+    raw_path = Path(record["raw_response_path"])
+
+    assert record["request_url"] == "https://llm.example.com/v1/responses"
+    assert record["response_status_code"] == 200
+    assert record["empty_content_reason"] == "responses output_text was empty"
+    assert raw_path.exists()
+    assert json.loads(raw_path.read_text(encoding="utf-8"))["output_text"] == ""

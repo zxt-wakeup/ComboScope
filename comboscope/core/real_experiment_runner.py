@@ -36,7 +36,14 @@ AGENT2_ACCEPTED_EDIT_TYPES = {
     "replace_lines",
     "add_feature_column_in_function",
 }
+AGENT2_FIRST_PASS_EDIT_TYPES = [
+    "replace_function",
+    "add_feature_column_in_function",
+    "insert_before_return",
+    "append_module_code",
+]
 AGENT2_NARROW_EDIT_TYPES = [
+    "replace_function",
     "add_feature_column_in_function",
     "insert_before_return",
     "insert_after_line",
@@ -607,6 +614,160 @@ def _deterministic_existing_feature_train_command_repair(
     }
 
 
+def _deterministic_missing_value_train_command_repair(
+    *,
+    wrapper: Path,
+    plan: dict[str, Any],
+    resource_context: dict[str, Any],
+    train_command: list[str],
+    validation_error: str,
+) -> dict[str, Any] | None:
+    missing_flag = _missing_value_flag_from_validation_error(validation_error)
+    if not missing_flag or not wrapper.exists():
+        return None
+
+    source_text = wrapper.read_text(encoding="utf-8", errors="ignore")
+    argparse_spec = _argparse_command_spec(source_text)
+    flags = argparse_spec.get("flags", {}) or {}
+    supported_flag = _argparse_supported_flag(flags, missing_flag) or _supported_arg_spelling(source_text, missing_flag)
+    if not supported_flag:
+        return None
+    arg_spec = flags.get(supported_flag)
+    if not arg_spec or not _argparse_spec_accepts_values(arg_spec) or _argparse_spec_accepts_multiple_values(arg_spec):
+        return None
+    if not _flag_matches_plan_feature_context(plan, missing_flag, supported_flag, arg_spec):
+        return None
+
+    repaired_value = _single_safe_enabled_choice(arg_spec)
+    if repaired_value is None:
+        return None
+    repaired = _insert_missing_argparse_value(train_command, missing_flag, supported_flag, repaired_value, source_text)
+    if repaired == train_command:
+        return None
+
+    command_error = _train_command_validation_error(repaired, wrapper, resource_context)
+    if command_error:
+        return {
+            "source": "deterministic_train_command_repair",
+            "notes": [command_error],
+            "accepted_schema": "train_command",
+            "code_generation_success": False,
+            "code_generation_failure_reason": command_error,
+            "failure_categories": ["train_command_contract_error"],
+            "normalized_rejections": [
+                {"path": "train_command", "reason": command_error, "category": "train_command_contract_error"}
+            ],
+            "repaired_train_command": repaired,
+            "command_contract_status": "invalid",
+        }
+    return {
+        "source": "deterministic_train_command_repair",
+        "notes": [f"Added missing value {repaired_value!r} for value-taking feature flag {supported_flag}."],
+        "accepted_schema": "train_command",
+        "code_generation_success": True,
+        "code_generation_failure_reason": "",
+        "failure_categories": [],
+        "normalized_rejections": [],
+        "repaired_train_command": repaired,
+        "train_py_changed_reason": "",
+        "train_py_unchanged_reason": (
+            f"train.py already defines and consumes {supported_flag}; the train_command was missing its value token."
+        ),
+        "entrypoint_import_chain_checked": True,
+        "command_contract_status": "repaired",
+    }
+
+
+def _missing_value_flag_from_validation_error(validation_error: str) -> str:
+    match = re.search(r"train_command missing value for (?P<flag>--[A-Za-z0-9][A-Za-z0-9_-]*)", validation_error)
+    return match.group("flag") if match else ""
+
+
+def _flag_matches_plan_feature_context(
+    plan: dict[str, Any],
+    missing_flag: str,
+    supported_flag: str,
+    arg_spec: dict[str, Any],
+) -> bool:
+    plan_flags = {
+        variant
+        for raw_arg in _feature_cli_args(plan)
+        if str(raw_arg).startswith("--")
+        for variant in _flag_variants(str(raw_arg).split("=", 1)[0])
+    }
+    if any(flag in plan_flags for flag in _flag_variants(missing_flag) + _flag_variants(supported_flag)):
+        return True
+
+    dest = str(arg_spec.get("dest") or "")
+    feature_text = _plan_feature_context_text(plan)
+    candidates = {
+        missing_flag[2:],
+        supported_flag[2:],
+        dest,
+        missing_flag[2:].replace("-", "_"),
+        missing_flag[2:].replace("_", "-"),
+        supported_flag[2:].replace("-", "_"),
+        supported_flag[2:].replace("_", "-"),
+    }
+    normalized_text = re.sub(r"[^a-z0-9_ -]+", " ", feature_text.lower())
+    for candidate in candidates:
+        normalized = candidate.strip().lower()
+        if normalized and normalized in normalized_text:
+            return True
+    return False
+
+
+def _plan_feature_context_text(plan: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for change in plan.get("changes", []) or []:
+        if not isinstance(change, dict):
+            continue
+        for key in ("feature_name", "feature_type", "construction", "cli_flag"):
+            if change.get(key):
+                parts.append(str(change.get(key)))
+        parts.extend(str(item) for item in change.get("cli_args", []) or [])
+        parts.extend(str(item) for item in change.get("audit_tokens", []) or [])
+        parts.extend(str(item) for item in change.get("field_sources", []) or [])
+        parts.extend(str(item) for item in change.get("validation_metrics", []) or [])
+    return " ".join(parts)
+
+
+def _single_safe_enabled_choice(arg_spec: dict[str, Any]) -> str | None:
+    choices = [str(item) for item in sorted(arg_spec.get("choices", set()) or set())]
+    if not choices:
+        return None
+    disabled_values = {"", "0", "false", "no", "none", "off", "disable", "disabled", "null", "nil"}
+    active = [item for item in choices if item.strip().lower() not in disabled_values]
+    inactive = [item for item in choices if item.strip().lower() in disabled_values]
+    if len(active) == 1 and inactive:
+        return active[0]
+    return None
+
+
+def _insert_missing_argparse_value(
+    command: list[str],
+    missing_flag: str,
+    supported_flag: str,
+    value: str,
+    source_text: str,
+) -> list[str]:
+    variants = set(_flag_variants(missing_flag) + _flag_variants(supported_flag))
+    repaired: list[str] = []
+    inserted = False
+    index = 0
+    while index < len(command):
+        item = str(command[index])
+        flag, inline_value = _split_inline_flag_value(item) if item.startswith("--") else (item, None)
+        supported_item = _supported_arg_spelling(source_text, flag) if flag.startswith("--") else None
+        repaired.append(item)
+        if not inserted and inline_value is None and (flag in variants or supported_item == supported_flag):
+            if index + 1 >= len(command) or str(command[index + 1]).startswith("--"):
+                repaired.append(value)
+                inserted = True
+        index += 1
+    return repaired
+
+
 def _remove_feature_cli_args_from_command(command: list[str], feature_args: list[str]) -> list[str]:
     removable_flags = {
         flag
@@ -682,6 +843,15 @@ def _repair_trial_code_after_train_command_failure(
     )
     if deterministic is not None:
         return {**base_record, **deterministic}
+    deterministic = _deterministic_missing_value_train_command_repair(
+        wrapper=wrapper,
+        plan=plan,
+        resource_context=resource_context,
+        train_command=train_command,
+        validation_error=validation_error,
+    )
+    if deterministic is not None:
+        return {**base_record, **deterministic}
     if llm_client is None:
         return {**base_record, "code_generation_failure_reason": "Agent2 LLM client is required for train_command repair"}
     if callable(getattr(llm_client, "available", None)) and not llm_client.available():
@@ -741,12 +911,14 @@ def _repair_trial_code_after_train_command_failure(
 
     repaired_train_command = _package_train_command(package)
     modified_files: list[str] = []
+    modified_functions: list[str] = []
     rejected_files: list[dict[str, str]] = []
     if isinstance(package.get("files"), list) or isinstance(package.get("edits"), list):
         stage_result = _stage_agent2_code_package(
             code_dir=code_dir,
             wrapper=wrapper,
             plan=plan,
+            execution_plan=execution_plan,
             resource_context=resource_context,
             editable_files=editable_files,
             package=package,
@@ -767,6 +939,7 @@ def _repair_trial_code_after_train_command_failure(
         _copy_staged_modified_files(stage_result["staging_dir"], code_dir, stage_result["modified_files"])
         _cleanup_staging_dir(stage_result["staging_dir"])
         modified_files = sorted(stage_result["modified_files"])
+        modified_functions = sorted(stage_result.get("modified_functions", []))
         rejected_files = stage_result.get("rejected_files", [])
     elif repaired_train_command:
         command_error = _train_command_validation_error(repaired_train_command, wrapper, resource_context)
@@ -800,6 +973,7 @@ def _repair_trial_code_after_train_command_failure(
     return {
         **base_record,
         "modified_files": modified_files,
+        "modified_functions": modified_functions,
         "rejected_files": rejected_files,
         "notes": _package_notes(package),
         "attempts": [result_info],
@@ -842,7 +1016,7 @@ def _agent2_train_command_repair_prompt(
             "Preserve train.py as the single process entrypoint.",
             "Do not modify labels, metrics, data split, evaluation windows, model family, loss/objective, or original experiment source.",
             "If train_command passes a flag, copied train.py must define that argparse flag unless parse_known_args is intentionally used by the source.",
-            "If selected_feature_actions declares cli_args, each corresponding argparse dest must be consumed in a reachable train.py path, not only added to parse_args.",
+            "Only feature CLI flags that remain in the repaired train_command are hard argparse contracts; declared-only feature cli_args may be satisfied by reachable always-on code evidence.",
             "If the right fix is command-only, return train_command and explain why no code edit is needed.",
             "For value-taking flags such as choices/string/float/int args, train_command must include the value as a separate argv token.",
             "train_command and cli_args must contain only real argv tokens; remove explanatory words like '(optional boolean flag ...)'.",
@@ -931,6 +1105,59 @@ def _feature_cli_tokens_from_command(command: list[str], source_text: str, featu
     return found
 
 
+def _feature_cli_reconciliation(
+    declared_cli_args: list[str],
+    source_text: str,
+    train_command: list[str] | None,
+) -> dict[str, Any]:
+    if train_command is None:
+        flags = [str(item) for item in declared_cli_args if str(item).startswith("--")]
+        return {
+            "declared_cli_args": declared_cli_args,
+            "effective_cli_args": declared_cli_args,
+            "ignored_intent_cli_args": [],
+            "notes": ["no train_command supplied; declared feature CLI args are audited as the executable contract"],
+            "effective_by_flag": {flag: [flag] for flag in flags},
+        }
+
+    command_tokens = _feature_cli_tokens_from_command([str(item) for item in train_command], source_text, declared_cli_args)
+    effective_cli_args: list[str] = []
+    ignored_flags: list[str] = []
+    notes: list[str] = []
+    for raw_arg in declared_cli_args:
+        raw_flag = str(raw_arg)
+        if not raw_flag.startswith("--"):
+            continue
+        supported = _supported_arg_spelling(source_text, raw_flag) or raw_flag
+        tokens = command_tokens.get(supported)
+        if tokens is None:
+            for variant in _flag_variants(supported) + _flag_variants(raw_flag):
+                tokens = command_tokens.get(variant)
+                if tokens is not None:
+                    break
+        if tokens:
+            effective_cli_args.extend(tokens)
+        else:
+            ignored_flags.append(raw_flag)
+
+    ignored_flags = list(dict.fromkeys(ignored_flags))
+    if ignored_flags:
+        notes.append(
+            "declared feature CLI args absent from effective train_command are treated as feature intent, not hard argparse contracts"
+        )
+    if effective_cli_args:
+        notes.append("feature CLI audit is scoped to args present in the effective train_command")
+    elif declared_cli_args:
+        notes.append("no declared feature CLI args are present in the effective train_command")
+    return {
+        "declared_cli_args": declared_cli_args,
+        "effective_cli_args": effective_cli_args,
+        "ignored_intent_cli_args": ignored_flags,
+        "notes": notes,
+        "effective_by_flag": command_tokens,
+    }
+
+
 def _merge_train_command_repair_record(code_dir: Path, repair: dict[str, Any]) -> None:
     path = code_dir / "agent2_code_modification.yaml"
     record = _read_agent2_code_modification(code_dir)
@@ -952,12 +1179,38 @@ def _merge_train_command_repair_record(code_dir: Path, repair: dict[str, Any]) -
         record["command_contract_status"] = repair.get("command_contract_status")
     modified = sorted({*(str(item) for item in record.get("modified_files", []) or []), *(str(item) for item in repair.get("modified_files", []) or [])})
     record["modified_files"] = modified
+    modified_functions = sorted(
+        {
+            *(str(item) for item in record.get("modified_functions", []) or []),
+            *(str(item) for item in repair.get("modified_functions", []) or []),
+        }
+    )
+    if modified_functions:
+        record["modified_functions"] = modified_functions
     if repair.get("notes"):
         record["notes"] = [*(record.get("notes", []) or []), *repair.get("notes", [])]
     if repair.get("code_generation_success") is True:
         record["source"] = str(record.get("source") or "llm_required") + "+llm_train_command_repair"
-        record["code_generation_success"] = True
-        record["code_generation_failure_reason"] = ""
+        existing_feature_schema = (
+            record.get("feature_resolution") == "existing_always_on_feature"
+            or record.get("accepted_schema") == "existing_code_feature"
+        )
+        if existing_feature_schema:
+            record["code_generation_success"] = True
+            record["feature_code_success"] = True
+            record["code_generation_failure_reason"] = ""
+            record["failure_categories"] = []
+            record["normalized_rejections"] = []
+            record["required_corrections"] = []
+        elif record.get("code_generation_success") is True:
+            record["code_generation_failure_reason"] = ""
+        else:
+            record["code_generation_success"] = False
+            record["code_generation_failure_reason"] = (
+                record.get("code_generation_failure_reason")
+                or "feature code generation was not verified before train_command repair"
+            )
+        record["command_contract_status"] = repair.get("command_contract_status") or "repaired"
         if repair.get("accepted_schema"):
             record["train_command_repair_schema"] = repair.get("accepted_schema")
         for key in ("train_py_changed_reason", "train_py_unchanged_reason", "entrypoint_import_chain_checked"):
@@ -1058,6 +1311,7 @@ def _repair_trial_code_after_backtest_failure(
         code_dir=code_dir,
         wrapper=wrapper,
         plan=plan,
+        execution_plan=execution_plan,
         resource_context=resource_context,
         editable_files=editable_files,
         package=package,
@@ -1079,6 +1333,7 @@ def _repair_trial_code_after_backtest_failure(
     return {
         **base_record,
         "modified_files": sorted(stage_result["modified_files"]),
+        "modified_functions": sorted(stage_result.get("modified_functions", [])),
         "rejected_files": stage_result.get("rejected_files", []),
         "notes": _package_notes(package),
         "attempts": [result_info],
@@ -1542,6 +1797,52 @@ def _trial_command(
     command, normalizations = _normalize_train_command_argv(command, source_text)
     if normalizations_out is not None:
         normalizations_out.extend(normalizations)
+    return command
+
+
+def _audit_train_command_for_code(
+    *,
+    plan: dict[str, Any],
+    wrapper: Path,
+    execution_plan: dict[str, Any] | None,
+    resource_context: dict[str, Any] | None,
+    package_train_command: list[str] | None = None,
+) -> list[str] | None:
+    raw_command = package_train_command
+    if not raw_command and isinstance(execution_plan, dict):
+        raw_plan_command = execution_plan.get("train_command")
+        if isinstance(raw_plan_command, list) and raw_plan_command:
+            raw_command = [str(item) for item in raw_plan_command]
+    if not raw_command:
+        return None
+
+    trial = wrapper.parent.parent
+    placeholders = {
+        "{python}": sys.executable,
+        "{train_py}": wrapper.as_posix(),
+        "{trial_id}": str(plan.get("trial_id") or trial.name),
+        "{trial_dir}": trial.as_posix(),
+        "{real_output_dir}": _trial_dirs(trial)["real_outputs"].as_posix(),
+        "{output_dir}": _trial_dirs(trial)["real_outputs"].as_posix(),
+    }
+    command: list[str] = []
+    for item in raw_command:
+        text = str(item)
+        for key, value in placeholders.items():
+            text = text.replace(key, value)
+        if text in {"python", "python3"}:
+            text = sys.executable
+        elif text in {"train.py", "./train.py"}:
+            text = wrapper.as_posix()
+        command.append(text)
+    if Path(command[0]).name.startswith("python") and len(command) > 1 and command[1] in {"train.py", "./train.py"}:
+        command[1] = wrapper.as_posix()
+
+    source_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
+    command = _apply_preserved_train_args(command, source_text, execution_plan or {})
+    command = _merge_plan_cli_args(command, plan, source_text)
+    command = _apply_declared_resource_cli_args(command, source_text, resource_context)
+    command, _ = _normalize_train_command_argv(command, source_text)
     return command
 
 
@@ -2642,6 +2943,7 @@ def _audit_feature_application(
     code_dir: Path,
     wrapper: Path,
     train_command: list[str] | None = None,
+    modified_functions: list[str] | None = None,
 ) -> dict[str, Any]:
     audit_path = code_dir / "agent2_feature_application_audit.yaml"
     changes = [change for change in plan.get("changes", []) if isinstance(change, dict)]
@@ -2662,11 +2964,17 @@ def _audit_feature_application(
         audit_path.write_text(yaml.safe_dump(audit, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return audit
 
+    effective_modified_functions = (
+        [str(item) for item in modified_functions]
+        if modified_functions is not None
+        else [str(item) for item in modification.get("modified_functions", []) or []]
+    )
     features = []
     for change in changes:
-        feature = _audit_single_feature_application(change, code_files, wrapper)
+        feature = _audit_single_feature_application(change, code_files, wrapper, train_command=train_command)
         _attach_entrypoint_reachability(feature, wrapper, code_files)
         _attach_feature_activation_checks(change, feature, wrapper, code_files, train_command)
+        _attach_implementation_assertions(change, feature, code_files, effective_modified_functions)
         features.append(feature)
     success = all(bool(item.get("applied")) for item in features)
     modified_files = modification.get("modified_files", []) or []
@@ -2699,6 +3007,7 @@ def _audit_feature_application(
         ),
         "features": features,
         "modified_files": modified_files,
+        "modified_functions": effective_modified_functions,
         "feature_evidence_files": evidence_files,
         "entrypoint_import_chain_checked": True,
         "audit_path": audit_path.as_posix(),
@@ -2723,9 +3032,11 @@ def _code_modification_status_fields(code_dir: Path) -> dict[str, Any]:
     return {
         "agent2_code_modification_path": (code_dir / "agent2_code_modification.yaml").as_posix(),
         "agent2_modified_files": modification.get("modified_files", []),
+        "agent2_modified_functions": modification.get("modified_functions", []),
         "agent2_rejected_files": modification.get("rejected_files", []),
         "agent2_fallback_used": modification.get("fallback_used"),
         "agent2_code_generation_success": modification.get("code_generation_success"),
+        "agent2_feature_code_success": modification.get("feature_code_success"),
         "agent2_code_generation_failure_reason": modification.get("code_generation_failure_reason"),
         "agent2_failure_categories": modification.get("failure_categories", []),
         "agent2_normalized_rejections": modification.get("normalized_rejections", []),
@@ -2739,15 +3050,22 @@ def _code_modification_status_fields(code_dir: Path) -> dict[str, Any]:
     }
 
 
-def _audit_single_feature_application(change: dict[str, Any], code_files: list[Path], wrapper: Path) -> dict[str, Any]:
+def _audit_single_feature_application(
+    change: dict[str, Any],
+    code_files: list[Path],
+    wrapper: Path,
+    train_command: list[str] | None = None,
+) -> dict[str, Any]:
     feature_name = str(change.get("feature_name") or "").strip()
     wrapper_text = wrapper.read_text(encoding="utf-8", errors="ignore") if wrapper.exists() else ""
-    cli_args = _normalize_cli_args_for_source(wrapper_text, _change_cli_args(change))
-    cli_arg_flags = [str(item) for item in cli_args if str(item).startswith("--")]
+    declared_cli_args = _normalize_cli_args_for_source(wrapper_text, _change_cli_args(change))
     if change.get("cli_flag"):
         flag = str(change["cli_flag"])
-        if flag not in cli_arg_flags:
-            cli_arg_flags.append(flag)
+        if flag not in declared_cli_args:
+            declared_cli_args.append(flag)
+    reconciliation = _feature_cli_reconciliation(declared_cli_args, wrapper_text, train_command)
+    cli_args = [str(item) for item in reconciliation["effective_cli_args"]]
+    cli_arg_flags = [str(item) for item in cli_args if str(item).startswith("--")]
     cli_arg_flags = list(dict.fromkeys(cli_arg_flags))
     cli_dests = _feature_cli_dest_names(cli_arg_flags)
     parsed_flags = [flag for flag in (_supported_arg_spelling(wrapper_text, arg) for arg in cli_arg_flags) if flag]
@@ -2775,13 +3093,24 @@ def _audit_single_feature_application(change: dict[str, Any], code_files: list[P
     evidence = _dedupe_evidence(evidence)
     unconsumed_cli_dests = [dest for dest in cli_dests if dest not in consumed_dests]
     cli_contract_success = not cli_arg_flags or (not unparsed_cli_args and not unconsumed_cli_dests)
-    applied = bool(evidence) and cli_contract_success
+    non_cli_evidence = [
+        item
+        for item in evidence
+        if isinstance(item, dict) and item.get("kind") != "cli_arg_consumed"
+    ]
+    ignored_intent_cli_args = [str(item) for item in reconciliation["ignored_intent_cli_args"]]
+    has_required_evidence = bool(non_cli_evidence) if ignored_intent_cli_args else bool(evidence)
+    applied = has_required_evidence and cli_contract_success
     failure_reason = ""
     if not applied:
         if unparsed_cli_args:
             failure_reason = "feature CLI args are not parsed by the generated train.py: " + ", ".join(unparsed_cli_args)
         elif unconsumed_cli_dests:
             failure_reason = "feature CLI args are parsed but not consumed outside argument parsing: " + ", ".join(unconsumed_cli_dests)
+        elif ignored_intent_cli_args and not non_cli_evidence:
+            failure_reason = (
+                "declared feature CLI args are absent from train_command and no non-CLI executable feature evidence was found"
+            )
         else:
             failure_reason = "no non-metadata code path constructs or consumes this feature"
 
@@ -2791,6 +3120,10 @@ def _audit_single_feature_application(change: dict[str, Any], code_files: list[P
         "audit_tokens": change.get("audit_tokens", []),
         "action": change.get("action"),
         "cli_args": cli_args,
+        "declared_cli_args": declared_cli_args,
+        "effective_cli_args": cli_args,
+        "ignored_intent_cli_args": ignored_intent_cli_args,
+        "cli_reconciliation_notes": reconciliation["notes"],
         "cli_dest_names": cli_dests,
         "parsed_flags": parsed_flags,
         "cli_contract_success": cli_contract_success,
@@ -2838,7 +3171,11 @@ def _attach_feature_activation_checks(
         feature["declared_feature_column_application"] = declared_columns
         if not declared_columns.get("success", False):
             feature["applied"] = False
-            feature["failure_category"] = "declared_feature_columns_missing"
+            feature["failure_category"] = (
+                "inactive_feature_gate"
+                if _declared_feature_columns_blocked_by_inactive_gate(declared_columns)
+                else "declared_feature_columns_missing"
+            )
             feature["failure_reason"] = (
                 "declared feature columns are missing, unreachable, disabled, or not included in model feature columns"
             )
@@ -2847,7 +3184,7 @@ def _attach_feature_activation_checks(
     if not feature.get("applied"):
         return
 
-    conditional_wiring = _conditional_cli_dependency_wiring(feature, wrapper, code_files)
+    conditional_wiring = _conditional_cli_dependency_wiring(feature, wrapper, code_files, train_command)
     if conditional_wiring:
         feature["conditional_cli_wiring"] = conditional_wiring
         if not conditional_wiring.get("success", False):
@@ -2872,6 +3209,94 @@ def _attach_feature_activation_checks(
         feature["failure_reason"] = (
             "guardrail feature evidence exists but trend_guardrail is not activated by train_command or argparse default"
         )
+
+
+def _attach_implementation_assertions(
+    change: dict[str, Any],
+    feature: dict[str, Any],
+    code_files: list[Path],
+    modified_functions: list[str],
+) -> None:
+    required_calls = _required_plan_calls(change)
+    if not required_calls:
+        return
+    modified_set = {str(item) for item in modified_functions if str(item)}
+    assertions: list[dict[str, Any]] = []
+    for call_name in required_calls:
+        evidence = _call_evidence_for_name(code_files, call_name)
+        modified_evidence = [
+            item
+            for item in evidence
+            if f"{Path(str(item.get('path') or '')).name}::{item.get('function')}" in modified_set
+        ]
+        assertions.append(
+            {
+                "kind": "required_plan_call",
+                "call": call_name,
+                "evidence": evidence,
+                "modified_function_evidence": modified_evidence,
+                "success": bool(modified_evidence) if modified_set else bool(evidence),
+            }
+        )
+
+    feature["implementation_assertions"] = {
+        "success": all(item.get("success", False) for item in assertions),
+        "modified_functions": sorted(modified_set),
+        "assertions": assertions,
+    }
+    if not feature["implementation_assertions"]["success"]:
+        feature["applied"] = False
+        feature["failure_category"] = "implementation_assertion_failed"
+        feature["failure_reason"] = (
+            "required plan calls were not implemented in the functions modified by this Agent2 code package"
+        )
+
+
+def _required_plan_calls(change: dict[str, Any]) -> list[str]:
+    construction = str(change.get("construction") or "")
+    calls: list[str] = []
+    patterns = [
+        r"\bcall\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"\b调用\s*([A-Za-z_][A-Za-z0-9_]*)\b",
+    ]
+    for pattern in patterns:
+        calls.extend(match.group(1) for match in re.finditer(pattern, construction, flags=re.IGNORECASE))
+    return list(dict.fromkeys(calls))
+
+
+def _call_evidence_for_name(code_files: list[Path], call_name: str) -> list[dict[str, Any]]:
+    evidence: list[dict[str, Any]] = []
+    for path in code_files:
+        if not path.exists() or not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+
+        class Visitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.function_stack: list[str] = []
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+                self.function_stack.append(node.name)
+                self.generic_visit(node)
+                self.function_stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+                self.function_stack.append(node.name)
+                self.generic_visit(node)
+                self.function_stack.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+                if _call_name(node.func).split(".")[-1] == call_name:
+                    item = _evidence(path, int(getattr(node, "lineno", 0) or 0), call_name)
+                    item["function"] = self.function_stack[-1] if self.function_stack else ""
+                    evidence.append(item)
+                self.generic_visit(node)
+
+        Visitor().visit(tree)
+    return _dedupe_evidence(evidence)
 
 
 def _declared_feature_column_application(
@@ -2899,7 +3324,7 @@ def _declared_feature_column_application(
             if evidence
             else {"reachable": False, "mode": "missing_declared_feature_column"}
         )
-        activation = _declared_feature_column_activation_status(wrapper, evidence, train_command)
+        activation = _declared_feature_column_activation_status(wrapper, code_files, evidence, train_command)
         feature_cols = (
             _declared_feature_column_model_input_status(code_files, column)
             if require_feature_cols
@@ -2927,6 +3352,20 @@ def _declared_feature_column_application(
     }
 
 
+def _declared_feature_columns_blocked_by_inactive_gate(declared_columns: dict[str, Any]) -> bool:
+    statuses = [item for item in declared_columns.get("columns", []) or [] if isinstance(item, dict)]
+    if not statuses:
+        return False
+    inactive = [
+        item
+        for item in statuses
+        if item.get("constructed")
+        and item.get("reachable")
+        and (item.get("activation") or {}).get("active") is False
+    ]
+    return bool(inactive) and len(inactive) == len(statuses)
+
+
 def _change_requires_feature_cols_integration(change: dict[str, Any]) -> bool:
     text = str(change.get("construction") or "").lower()
     return "feature_cols" in text or "model input" in text or "model-input" in text
@@ -2934,24 +3373,35 @@ def _change_requires_feature_cols_integration(change: dict[str, Any]) -> bool:
 
 def _declared_feature_column_activation_status(
     wrapper: Path,
+    code_files: list[Path],
     evidence: list[dict[str, Any]],
     train_command: list[str] | None,
 ) -> dict[str, Any]:
     wrapper_resolved = wrapper.resolve()
+    code_by_resolved = {path.resolve(): path for path in code_files if path.exists()}
     inactive_call_sites: list[dict[str, Any]] = []
     checked: list[dict[str, Any]] = []
     for item in evidence:
         path = Path(str(item.get("path") or "")).resolve()
-        if path != wrapper_resolved:
-            continue
         function_name = str(item.get("function") or "")
-        if not function_name or function_name in {"main", "run_online_pipeline", "train_backtest_and_refit_model", "build_features"}:
+        if not function_name:
             continue
-        call_sites = _wrapper_function_activation_call_sites(wrapper, function_name, train_command)
-        checked.append({"function": function_name, "call_sites": call_sites})
+
+        if path == wrapper_resolved:
+            if function_name in {"main", "run_online_pipeline", "train_backtest_and_refit_model", "build_features"}:
+                continue
+            call_sites = _wrapper_function_activation_call_sites(wrapper, function_name, train_command)
+            checked.append({"path": wrapper.name, "function": function_name, "call_sites": call_sites})
+        else:
+            dependency = code_by_resolved.get(path)
+            if dependency is None:
+                continue
+            call_sites = _wrapper_dependency_function_call_sites(wrapper, dependency, function_name, train_command)
+            checked.append({"path": dependency.name, "function": function_name, "call_sites": call_sites})
+
         if call_sites and any(site.get("active") for site in call_sites):
             return {"active": True, "source": "active_wrapper_call_site", "checked": checked}
-        inactive_call_sites.extend(call_sites)
+        inactive_call_sites.extend(site for site in call_sites if site.get("active") is False)
     if inactive_call_sites:
         return {"active": False, "source": "inactive_wrapper_call_site", "checked": checked}
     return {"active": True, "source": "no_inactive_gate_detected", "checked": checked}
@@ -3214,6 +3664,7 @@ def _conditional_cli_dependency_wiring(
     feature: dict[str, Any],
     wrapper: Path,
     code_files: list[Path],
+    train_command: list[str] | None = None,
 ) -> dict[str, Any] | None:
     if not feature.get("cli_args"):
         return None
@@ -3243,7 +3694,7 @@ def _conditional_cli_dependency_wiring(
         if key in seen:
             continue
         seen.add(key)
-        call_sites = _wrapper_dependency_function_call_sites(wrapper, dependency, function_name)
+        call_sites = _wrapper_dependency_function_call_sites(wrapper, dependency, function_name, train_command)
         checked.append({"path": dependency.name, "function": function_name, "call_sites": call_sites})
         if not call_sites:
             missing.append(
@@ -3254,15 +3705,21 @@ def _conditional_cli_dependency_wiring(
                 }
             )
             continue
-        missing.extend(call for call in call_sites if not call.get("passes_args"))
+        missing.extend(call for call in call_sites if call.get("active") is not False and not call.get("passes_args"))
     if not checked:
         return None
     return {"success": not missing, "checked": checked, "missing_args_call_sites": missing}
 
 
-def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, function_name: str) -> list[dict[str, Any]]:
+def _wrapper_dependency_function_call_sites(
+    wrapper: Path,
+    dependency: Path,
+    function_name: str,
+    train_command: list[str] | None = None,
+) -> list[dict[str, Any]]:
     try:
-        wrapper_tree = ast.parse(wrapper.read_text(encoding="utf-8", errors="ignore"))
+        source_text = wrapper.read_text(encoding="utf-8", errors="ignore")
+        wrapper_tree = ast.parse(source_text)
         dependency_tree = ast.parse(dependency.read_text(encoding="utf-8", errors="ignore"))
     except SyntaxError:
         return []
@@ -3293,6 +3750,7 @@ def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, fun
     class Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
             self.function_stack: list[str] = []
+            self.condition_stack: list[ast.AST] = []
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
             self.function_stack.append(node.name)
@@ -3304,6 +3762,17 @@ def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, fun
             self.generic_visit(node)
             self.function_stack.pop()
 
+        def visit_If(self, node: ast.If) -> None:  # noqa: N802
+            self.condition_stack.append(node.test)
+            for child in node.body:
+                self.visit(child)
+            self.condition_stack.pop()
+            if node.orelse:
+                self.condition_stack.append(ast.UnaryOp(op=ast.Not(), operand=node.test))
+                for child in node.orelse:
+                    self.visit(child)
+                self.condition_stack.pop()
+
         def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
             if _wrapper_call_targets_dependency_function(
                 node,
@@ -3313,6 +3782,10 @@ def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, fun
                 module_aliases,
                 wildcard_import,
             ):
+                conditions = [
+                    _condition_activation_status(source_text, train_command or [], condition)
+                    for condition in self.condition_stack
+                ]
                 call_sites.append(
                     {
                         "path": wrapper.name,
@@ -3320,6 +3793,8 @@ def _wrapper_dependency_function_call_sites(wrapper: Path, dependency: Path, fun
                         "function": self.function_stack[-1] if self.function_stack else "",
                         "snippet": _node_snippet(node.func),
                         "passes_args": _call_passes_args_object(node, arg_index),
+                        "conditions": conditions,
+                        "active": all(item.get("active", True) for item in conditions),
                     }
                 )
             self.generic_visit(node)
@@ -3505,6 +3980,18 @@ def _function_name_at_line(path: Path, line: int) -> str:
         if start <= line <= end:
             return node.name
     return ""
+
+
+def _function_names_in_file(path: Path) -> list[str]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return []
+    return [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
 
 
 def _reachable_dependency_functions_from_wrapper(wrapper: Path, dependency: Path) -> set[str]:
@@ -4360,6 +4847,7 @@ def _existing_feature_resolution(code_dir: Path, wrapper: Path, plan: dict[str, 
             ],
             "accepted_schema": "existing_code_feature",
             "code_generation_success": True,
+            "feature_code_success": True,
             "code_generation_failure_reason": "",
             "failure_categories": [],
             "normalized_rejections": [],
@@ -4385,6 +4873,7 @@ def _existing_feature_resolution(code_dir: Path, wrapper: Path, plan: dict[str, 
             ],
             "accepted_schema": "train_command_args",
             "code_generation_success": True,
+            "feature_code_success": True,
             "code_generation_failure_reason": "",
             "failure_categories": [],
             "normalized_rejections": [],
@@ -4480,6 +4969,7 @@ def _modify_trial_code_with_agent2(
         "code_index_path": (code_dir / "agent2_code_index.yaml").as_posix(),
         "attempts": [],
         "code_generation_success": False,
+        "feature_code_success": False,
         "code_generation_failure_reason": "",
         "feature_resolution": "needs_code_patch",
         "command_contract_status": "unknown",
@@ -4493,6 +4983,7 @@ def _modify_trial_code_with_agent2(
             "source": "plan_cli_args",
             "notes": ["Source already supports the requested feature variation through existing CLI arguments."],
             "code_generation_success": True,
+            "feature_code_success": True,
             "code_generation_failure_reason": "",
             "accepted_schema": "train_command_args",
             "train_py_changed_reason": "",
@@ -4541,6 +5032,7 @@ def _modify_trial_code_with_agent2(
         return {
             "source": "llm_edits" if package.get("edits") else "llm_multi_file",
             "modified_files": sorted(stage_result["modified_files"]),
+            "modified_functions": sorted(stage_result.get("modified_functions", [])),
             "rejected_files": rejected_files,
             "fallback_used": False,
             "editable_files": sorted(editable_files),
@@ -4551,6 +5043,7 @@ def _modify_trial_code_with_agent2(
             "attempts": attempts,
             "accepted_schema": "edits" if package.get("edits") else "files",
             "code_generation_success": True,
+            "feature_code_success": True,
             "code_generation_failure_reason": "",
             "failure_categories": [],
             "normalized_rejections": [],
@@ -4594,10 +5087,12 @@ def _modify_trial_code_with_agent2(
                 code_dir=code_dir,
                 wrapper=wrapper,
                 plan=plan,
+                execution_plan=execution_plan,
                 resource_context=resource_context,
                 editable_files=editable_files,
                 package=package,
                 allow_full_file_replacement=False,
+                accepted_edit_types=set(AGENT2_FIRST_PASS_EDIT_TYPES),
             )
             rejected_files.extend(stage_result.get("rejected_files", []))
             notes.extend(_package_notes(package))
@@ -4646,6 +5141,7 @@ def _modify_trial_code_with_agent2(
                 code_dir=code_dir,
                 wrapper=wrapper,
                 plan=plan,
+                execution_plan=execution_plan,
                 resource_context=resource_context,
                 editable_files=editable_files,
                 package=repair_package,
@@ -4716,11 +5212,13 @@ def _try_apply_deterministic_feature_patch(
     return {
         "source": "deterministic_feature_template",
         "modified_files": sorted(stage_result["modified_files"]),
+        "modified_functions": sorted(stage_result.get("modified_functions", [])),
         "rejected_files": stage_result.get("rejected_files", []),
         "fallback_used": False,
         "notes": _package_notes(package),
         "accepted_schema": "files",
         "code_generation_success": True,
+        "feature_code_success": True,
         "code_generation_failure_reason": "",
         "failure_categories": [],
         "normalized_rejections": [],
@@ -5911,48 +6409,52 @@ def _agent2_slice_codegen_prompt(
 ) -> str:
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "Implement selected_feature_actions using only the provided source_slices. Return narrow YAML edits; do not return full files.",
+        "task": (
+            "Implement selected_feature_actions by replacing copied trial-code functions from provided source_slices. "
+            "Prefer one replace_function edit for each touched function; do not use raw line-number edits in this first pass."
+        ),
         "preferred_yaml_schema": {
             "edits": [
                 {
                     "path": "train.py",
-                    "type": "replace_function | insert_after_line | insert_before_return | replace_lines | append_module_code",
-                    "function": "required for replace_function/insert_before_return",
-                    "line": "required for insert_after_line",
-                    "start_line": "required for replace_lines",
-                    "end_line": "required for replace_lines",
+                    "type": "replace_function | add_feature_column_in_function | insert_before_return | append_module_code",
+                    "function": "required for replace_function/add_feature_column_in_function/insert_before_return",
                     "content": "<only the replacement function or inserted lines>",
                 }
             ],
             "change_summary": "what changed and why it implements the requested feature",
             "expected_training_path": "how train.py reaches the modified code and why the current train_command should run",
             "train_command": "optional corrected argv token list if the current command must change",
+            "implementation_assertions": [
+                "machine-checkable statement such as util.py::build_features calls time_series_continuization before feature_cols"
+            ],
             "train_py_changed_reason": "required if train.py is edited; describe wiring/default/preset/output-path change",
             "train_py_unchanged_reason": "required if train.py is not edited; explain how train.py imports/calls the changed dependency",
             "entrypoint_import_chain_checked": True,
             "notes": ["what changed"],
         },
         "valid_edit_type_examples": [
-            {"path": "util.py", "type": "append_module_code", "content": "def helper(...):\n    ..."},
-            {"path": "util.py", "type": "add_feature_column_in_function", "function": "build_features", "content": "feature_col = 'new_feature'\ndf[feature_col] = ..."},
-            {"path": "util.py", "type": "insert_before_return", "function": "build_features", "content": "df['new_feature'] = ..."},
-            {"path": "util.py", "type": "insert_after_line", "line": 120, "content": "df['new_feature'] = ..."},
-            {"path": "util.py", "type": "replace_lines", "start_line": 120, "end_line": 121, "content": "df['new_feature'] = ..."},
             {"path": "util.py", "type": "replace_function", "function": "build_features", "content": "def build_features(...):\n    ..."},
             {"path": "train.py", "type": "replace_function", "function": "parse_args", "content": "def parse_args(...):\n    ..."},
+            {"path": "util.py", "type": "add_feature_column_in_function", "function": "build_features", "content": "feature_col = 'new_feature'\ndf[feature_col] = ..."},
+            {"path": "util.py", "type": "insert_before_return", "function": "build_features", "content": "df['new_feature'] = ..."},
+            {"path": "util.py", "type": "append_module_code", "content": "def helper(...):\n    ..."},
         ],
-        "accepted_edit_types": _agent2_edit_types_for_prompt(),
-        "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
+        "accepted_edit_types": AGENT2_FIRST_PASS_EDIT_TYPES,
+        "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff", "insert_after_line", "replace_lines"],
         "forbidden_default_schema": "files",
         "guardrails": [
             "path must be basename under trial code/ only.",
             "Every edits item must include one accepted type.",
+            "Each selected source_slice contains the complete target function plus nearby context; copy the original signature exactly when using replace_function.",
             "Use source_slices plus code_index summaries; do not rely on or request full trial source.",
+            "First-pass edits must be function-scoped. Do not return insert_after_line, replace_lines, unified diffs, or line-number patches.",
+            "If a selected function is the feature-building path, replace that function rather than splicing unindented lines into it.",
             "fast_path_candidates are hints only; do not invent new deterministic business templates from them.",
             "Make the smallest source change that is likely to pass the current train_command and output_contract.",
             "Implement every action in selected_feature_actions; ignore lower-priority candidate_experiments and extra suggested features.",
             "If selected_feature_actions contains multiple coordinated actions, wire all of them into the reachable training path or explain only through executable code evidence why a source-supported CLI action needs no code edit.",
-            "If selected_feature_actions or agent2_execution_plan introduces a new CLI argument, either modify copied train.py so argparse defines and reachable training code consumes that argument, or return a corrected train_command that removes the unused argument and explain why the feature does not need a command switch.",
+            "If the effective train_command introduces a new CLI argument, either modify copied train.py so argparse defines and reachable training code consumes that argument, or return a corrected train_command that removes the unused argument and explain why the feature does not need a command switch.",
             "If a feature CLI gates code inside a dependency function, train.py call sites must pass args=args into that dependency function; parsing the flag and consuming it only in util.py is not sufficient.",
             "If a guardrail feature relies on apply_recent_trend_guardrail or similar helper code, ensure train_command or copied argparse/defaults activate the guardrail instead of leaving trend_guardrail as none.",
             "Do not leave train_command with unsupported argparse flags or missing values; value-taking flags must receive separate argv value tokens.",
@@ -5966,13 +6468,14 @@ def _agent2_slice_codegen_prompt(
             "If adding a helper, ensure an existing training/feature path calls it.",
             "If adding a feature column, ensure it exists before feature_cols is returned or used by model training.",
             "If editing only util.py or another dependency, verify train.py imports and calls the changed function path.",
-            "If editing only util.py while selected_feature_actions declares cli_args, train.py must already parse and consume those cli_args; otherwise edit train.py too.",
+            "If editing only util.py while selected_feature_actions declares cli_args, train.py must parse and consume only the feature CLI args that remain in the effective train_command; declared-only CLI intent can be satisfied by reachable always-on feature code.",
             "train.py is the only process entrypoint; util.py and other dependencies must be reached by local imports/calls, not executed as separate scripts.",
             "Only modify train.py for feature wiring, trial default paths, argparse/preset/default switches, or output path handling.",
             "Do not change evaluation dates/windows, split_data, train_eval_end/defaults, valid_days/test_days, labels, metrics, output filtering, standardization, output_contract semantics, category maps, output writing, or logging unless the user explicitly approved it. Model family, loss/objective, cleaning, and training strategy may be adjusted when supported by clear evidence and documented with risks, expected gains, and rollback steps.",
             "replace_function content must preserve the original function signature, existing keyword calls, defaults, and return arity.",
             "Prefer inserting the new feature near the existing feature construction path instead of rewriting unrelated training logic.",
             "Feature column or helper names should include feature_name or a clear token derived from it so audit can find executable evidence.",
+            "implementation_assertions must describe the exact feature calls/columns/wiring that your edits implement; assertions must be true in the modified functions, not merely elsewhere in old copied code.",
             "The generated code must run through the current train_command and produce files matching output_contract prediction/actual fields.",
         ],
         "trial_codegen_rules": _agent2_codegen_skill_rules(
@@ -6029,15 +6532,16 @@ def _agent2_slice_repair_prompt(
     repair_guidance = _agent2_repair_guidance(failure_history, locator, plan)
     primary_changes = _agent2_primary_feature_changes(plan)
     payload = {
-        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。只修复失败编辑项，返回窄 YAML edits，不要返回完整 files。",
+        "task": "上一版代码包未通过路径/签名/编译/运行时调用契约/特征应用审计。优先用 replace_function 修复复制代码中的目标函数；只修复失败编辑项，返回窄 YAML edits，不要返回完整 files。",
         "repair_priorities": [
             "If failure mentions unsupported edit type, every edits item must include one accepted edit type; prefer narrow edits.",
             "If failure mentions signature incompatible, preserve every original parameter and existing keyword call.",
             "If failure mentions runtime call contract, fix the exact helper/function call so required parameters are passed and unknown keywords are removed.",
             "If failure mentions no executable evidence, construct or consume a real feature column/helper/CLI path containing the requested feature token.",
+            "If failure mentions implementation assertions, repair the feature function itself; do not only add argparse/CLI wiring.",
             "If failure mentions evaluation_scope_modified, revert any change to split/evaluation windows/label/metric/output standardization and only edit feature/model-input code.",
             "If failure says evidence is not reachable from train.py, modify train.py or the dependency call chain so train.py imports and calls the changed path.",
-            "If failure mentions feature CLI args are not parsed or not consumed, modify copied train.py parse_args and reachable training code, or remove the unused CLI from train_command if the feature is always-on by code.",
+            "If failure mentions effective feature CLI args are not parsed or not consumed, modify copied train.py parse_args and reachable training code, or remove the unused CLI from train_command if the feature is always-on by code.",
             "If failure mentions dependency call sites or conditional CLI wiring, pass args=args from train.py into the dependency feature builder/helper that consumes the feature CLI.",
             "If failure mentions guardrail activation, add a valid train_command value such as --trend_guardrail downtrend_clip or change the copied trial default/preset so the guardrail helper is not left at none.",
             "If failure mentions declared feature columns, construct every named output column from the plan exactly, wire the helper through an active train.py path, and include the columns before feature_cols/model input is built.",
@@ -6045,6 +6549,7 @@ def _agent2_slice_repair_prompt(
             "If audit did not recognize a new feature column, use a direct or traceable column name containing the feature token, such as feature_col = f'{feature_name}_...' followed by df[feature_col] = ...",
             "If a helper was added, call it from an existing train or feature-building path.",
             "If required_corrections includes original_signature, copy that signature exactly before changing function body.",
+            "Prefer replace_function over raw line-number edits when repairing Python function-body failures.",
             "Use source code parameter names such as label_col/target_col/date_col/id_cols/group_cols/args when available; do not hardcode evaluation artifact columns unless the copied training source uses them.",
             "Use source_locator.signature_constraints and entrypoint_import_chain before editing; do not switch to full-file replacement unless unavoidable.",
             "Repair the concrete failure; do not regenerate an unrelated full training pipeline.",
@@ -6054,6 +6559,7 @@ def _agent2_slice_repair_prompt(
             "train_command": "optional corrected argv token list when the command contract must change",
             "change_summary": "what was fixed",
             "expected_training_path": "why the repaired code should run",
+            "implementation_assertions": ["machine-checkable statements satisfied by the repaired modified functions"],
         },
         "accepted_edit_types": _agent2_edit_types_for_prompt(),
         "forbidden_edit_types": ["", "modify_function", "insert_code", "patch", "diff"],
@@ -6123,6 +6629,12 @@ def _agent2_codegen_skill_rules(failure_categories: list[str] | None = None) -> 
             "columns in reachable feature-building code, ensure the helper call is not disabled by the current train_command/"
             "preset, and include the columns before feature_cols/model input is built. Existing related columns do not count."
         )
+    if "inactive_feature_gate" in categories:
+        sections.append(
+            "Inactive feature gate repair: the feature code exists, but the current train_command/preset disables the helper "
+            "call. Activate the flag through train_command or preset defaults, or move the feature construction to an always-on "
+            "reachable path before feature_cols/model input is built."
+        )
     return _truncate("\n\n".join(sections), 5200)
 
 
@@ -6143,6 +6655,8 @@ def _agent2_category_repair_rules(failure_categories: list[str] | None = None) -
         rules.append("Activate guardrail mode via train_command or copied argparse/defaults; do not leave trend_guardrail as none.")
     if "declared_feature_columns_missing" in categories:
         rules.append("Construct every explicitly declared feature column and include it in the active feature_cols/model-input path.")
+    if "inactive_feature_gate" in categories:
+        rules.append("Do not leave the requested feature behind an inactive args flag or preset branch for the final train_command.")
     return rules
 
 
@@ -6557,6 +7071,8 @@ def _failure_category_from_reason(reason: str) -> str:
         return "guardrail_not_activated"
     if "declared feature columns" in lowered:
         return "declared_feature_columns_missing"
+    if "inactive feature gate" in lowered or "inactive args flag" in lowered or "disabled by the current train_command" in lowered:
+        return "inactive_feature_gate"
     if "context_too_large" in lowered:
         return "context_too_large"
     if "prompt_budget_exceeded" in lowered:
@@ -6644,6 +7160,10 @@ def _required_corrections_for_failure(
     if "declared_feature_columns_missing" in categories:
         corrections.append(
             "Construct every explicitly declared output feature column, ensure its helper path is active for the current train_command/preset, and include it before feature_cols/model input is built."
+        )
+    if "inactive_feature_gate" in categories:
+        corrections.append(
+            "Activate the feature gate for the final train_command/preset or move feature construction into an always-on reachable feature-building path."
         )
     if "invalid_package" in categories or "invalid_yaml_package" in categories:
         corrections.append("Return a valid YAML mapping with edits or files; do not return Markdown or commentary.")
@@ -6787,6 +7307,8 @@ def _must_not_repeat_for_categories(categories: list[str]) -> list[str]:
         rules.append("Do not leave guardrail helpers disabled by the default none mode.")
     if "declared_feature_columns_missing" in categories:
         rules.append("Do not satisfy the audit with old related columns; implement the exact declared output columns and active feature_cols wiring.")
+    if "inactive_feature_gate" in categories:
+        rules.append("Do not leave exact feature columns behind an inactive args flag or preset branch.")
     if "runtime_contract_error" in categories:
         rules.append("Do not call local helpers without their required parameters, especially date_col/label_col/id_cols-style feature builder arguments.")
     return rules
@@ -6815,7 +7337,9 @@ def _stage_agent2_code_package(
     resource_context: dict[str, Any],
     editable_files: set[str],
     package: dict[str, Any],
+    execution_plan: dict[str, Any] | None = None,
     allow_full_file_replacement: bool = False,
+    accepted_edit_types: set[str] | None = None,
 ) -> dict[str, Any]:
     staging_dir = code_dir / "_agent2_staging"
     _cleanup_staging_dir(staging_dir)
@@ -6825,6 +7349,7 @@ def _stage_agent2_code_package(
 
     rejected: list[dict[str, str]] = []
     modified_files: set[str] = set()
+    modified_functions: set[str] = set()
     accepted_files, file_rejections = _validate_agent2_file_package(
         package,
         editable_files,
@@ -6833,10 +7358,17 @@ def _stage_agent2_code_package(
     )
     rejected.extend(file_rejections)
     for rel_path, content in accepted_files.items():
-        (staging_dir / rel_path).write_text(_rewrite_data_paths(content, resource_context), encoding="utf-8")
+        target_path = staging_dir / rel_path
+        target_path.write_text(_rewrite_data_paths(content, resource_context), encoding="utf-8")
         modified_files.add(rel_path)
+        modified_functions.update(f"{rel_path}::{name}" for name in _function_names_in_file(target_path))
 
-    edits, edit_rejections = _validate_agent2_edits_package(package, editable_files, code_dir)
+    edits, edit_rejections = _validate_agent2_edits_package(
+        package,
+        editable_files,
+        code_dir,
+        accepted_edit_types=accepted_edit_types,
+    )
     rejected.extend(edit_rejections)
     for edit in edits:
         path = staging_dir / edit["path"]
@@ -6855,7 +7387,9 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+                modified_functions.add(f"{edit['path']}::{edit['function']}")
         elif edit["type"] == "insert_after_line":
+            function_name = _function_name_at_line(path, int(edit["line"]))
             ok, reason = _insert_after_line_source(
                 path,
                 int(edit["line"]),
@@ -6865,6 +7399,8 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+                if function_name:
+                    modified_functions.add(f"{edit['path']}::{function_name}")
         elif edit["type"] == "insert_before_return":
             ok, reason = _insert_before_return_source(
                 path,
@@ -6875,7 +7411,9 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+                modified_functions.add(f"{edit['path']}::{edit['function']}")
         elif edit["type"] == "replace_lines":
+            function_name = _function_name_at_line(path, int(edit["start_line"]))
             ok, reason = _replace_lines_source(
                 path,
                 int(edit["start_line"]),
@@ -6886,6 +7424,8 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+                if function_name:
+                    modified_functions.add(f"{edit['path']}::{function_name}")
         elif edit["type"] == "add_feature_column_in_function":
             ok, reason = _add_feature_column_in_function_source(
                 path,
@@ -6896,6 +7436,7 @@ def _stage_agent2_code_package(
                 rejected.append({"path": edit["path"], "reason": reason})
             else:
                 modified_files.add(edit["path"])
+                modified_functions.add(f"{edit['path']}::{edit['function']}")
 
     if not modified_files:
         return _attach_agent2_failure_context({
@@ -6948,11 +7489,19 @@ def _stage_agent2_code_package(
         encoding="utf-8",
     )
     package_train_command = package.get("train_command") if isinstance(package.get("train_command"), list) else None
+    audit_train_command = _audit_train_command_for_code(
+        plan=plan,
+        wrapper=staging_dir / wrapper.name,
+        execution_plan=execution_plan,
+        resource_context=resource_context,
+        package_train_command=[str(item) for item in package_train_command] if package_train_command else None,
+    )
     audit = _audit_feature_application(
         plan,
         staging_dir,
         staging_dir / wrapper.name,
-        train_command=[str(item) for item in package_train_command] if package_train_command else None,
+        train_command=audit_train_command,
+        modified_functions=sorted(modified_functions),
     )
     if not audit.get("success", False):
         return _attach_agent2_failure_context({
@@ -6968,6 +7517,7 @@ def _stage_agent2_code_package(
         "success": True,
         "staging_dir": staging_dir,
         "modified_files": sorted(modified_files),
+        "modified_functions": sorted(modified_functions),
         "rejected_files": rejected,
         "audit": audit,
     }
@@ -7006,6 +7556,8 @@ def _validate_agent2_edits_package(
     package: dict[str, Any],
     editable_files: set[str],
     code_dir: Path,
+    *,
+    accepted_edit_types: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     edits: list[dict[str, Any]] = []
     rejected: list[dict[str, str]] = []
@@ -7020,7 +7572,8 @@ def _validate_agent2_edits_package(
             continue
         edit_type = str(item.get("type") or "")
         content = item.get("content")
-        if edit_type not in AGENT2_ACCEPTED_EDIT_TYPES:
+        allowed_edit_types = accepted_edit_types or AGENT2_ACCEPTED_EDIT_TYPES
+        if edit_type not in allowed_edit_types:
             rejected.append({"path": raw_path, "reason": f"unsupported edit type: {edit_type}"})
             continue
         if not isinstance(content, str) or not content.strip():
@@ -7070,7 +7623,7 @@ def _insert_after_line_source(path: Path, line: int, content: str) -> tuple[bool
     lines = source.splitlines()
     if line < 1 or line > len(lines):
         return False, f"insert_after_line line out of range: {line}"
-    insert_lines = content.strip("\n").splitlines()
+    insert_lines = _indent_edit_content(content, _line_insertion_indent(lines, line - 1))
     if not insert_lines:
         return False, "insert_after_line content is empty"
     lines[line:line] = insert_lines
@@ -7116,12 +7669,24 @@ def _replace_lines_source(path: Path, start_line: int, end_line: int, content: s
     lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     if start_line < 1 or end_line < start_line or end_line > len(lines):
         return False, f"replace_lines range out of range: {start_line}-{end_line}"
-    replacement = content.strip("\n").splitlines()
+    replacement = _indent_edit_content(content, _line_indent(lines[start_line - 1]))
     if not replacement:
         return False, "replace_lines content is empty"
     lines[start_line - 1 : end_line] = replacement
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return True, ""
+
+
+def _line_indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _line_insertion_indent(lines: list[str], index: int) -> str:
+    line = lines[index] if 0 <= index < len(lines) else ""
+    indent = _line_indent(line)
+    if line.rstrip().endswith(":"):
+        return indent + "    "
+    return indent
 
 
 def _indent_edit_content(content: str, indent: str) -> list[str]:
@@ -7867,6 +8432,7 @@ def _write_code_modification_record(
         "llm_available": bool(last_call.available) if last_call else False,
         "llm_success": bool(last_call.success) if last_call else False,
         "modified_files": modification.get("modified_files", []),
+        "modified_functions": modification.get("modified_functions", []),
         "rejected_files": modification.get("rejected_files", []),
         "fallback_used": bool(modification.get("fallback_used", False)),
         "editable_files": modification.get("editable_files", []),
@@ -7877,6 +8443,7 @@ def _write_code_modification_record(
         "attempts": [_sanitize_attempt_record(item) for item in modification.get("attempts", [])],
         "accepted_schema": modification.get("accepted_schema"),
         "code_generation_success": modification.get("code_generation_success"),
+        "feature_code_success": modification.get("feature_code_success"),
         "code_generation_failure_reason": modification.get("code_generation_failure_reason", ""),
         "failure_categories": modification.get("failure_categories", []),
         "normalized_rejections": modification.get("normalized_rejections", []),
@@ -7933,6 +8500,7 @@ def _update_code_modification_runtime_fields(
             item for item in record.get("normalized_rejections", []) or [] if isinstance(item, dict)
         ]
         record["code_generation_success"] = False
+        record["feature_code_success"] = False
         record["code_generation_failure_reason"] = (
             record.get("code_generation_failure_reason")
             or "feature application audit failed before training"
@@ -7944,6 +8512,8 @@ def _update_code_modification_runtime_fields(
             record["failure_categories"],
             record["normalized_rejections"],
         )
+    elif record.get("code_generation_success") is True and record.get("feature_code_success") is None:
+        record["feature_code_success"] = True
     modified_files = {str(item) for item in record.get("modified_files", []) or []}
     if "train.py" in modified_files and not record.get("train_py_changed_reason"):
         record["train_py_changed_reason"] = "Agent2 modified train.py to wire trial defaults, CLI/preset, or feature call path."

@@ -445,7 +445,7 @@ def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp:
     assert "forecast-optimization-case-reference" in report_prompt
     build_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "BuildExecutionPlan")
     build_call = next(call for call in client.calls if call["step"] == "BuildExecutionPlan")
-    assert build_call["stream"] is True
+    assert build_call["stream"] is False
     assert build_call["timeout"] == langgraph_flow.AGENT2_PLANNING_TIMEOUT
     assert "agent1_forecast_report_excerpt" in build_prompt
     route = yaml.safe_load((output_dir / "agent1" / "agent1_skill_route.yaml").read_text(encoding="utf-8"))
@@ -514,7 +514,7 @@ def test_run_once_repairs_invalid_agent2_execution_plan(
     assert "{data_path}" not in yaml.safe_dump(execution_plan)
     build_calls = [call for call in client.calls if call["step"] == "BuildExecutionPlan"]
     assert len(build_calls) == 2
-    assert all(call["stream"] is True for call in build_calls)
+    assert all(call["stream"] is False for call in build_calls)
     assert all(call["timeout"] == langgraph_flow.AGENT2_PLANNING_TIMEOUT for call in build_calls)
     assert "unsupported placeholders" in build_calls[1]["user_prompt"] or "required data file" in build_calls[1]["user_prompt"]
 

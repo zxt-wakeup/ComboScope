@@ -88,6 +88,16 @@ export LLM_BASE_URL="https://api.example.com/v1"
 export LLM_MODEL="你的模型名"
 ```
 
+`openai-compatible` 会按模型名选择接口：GPT/Codex 系列默认请求 `POST /v1/responses`，GLM 以及其他非 GPT/Codex 模型默认请求 `POST /v1/chat/completions`。
+
+如果你的 provider 需要固定某一种接口，可以显式指定：
+
+```bash
+export COMBOSCOPE_LLM_API_MODE="chat"
+# 或
+export COMBOSCOPE_LLM_API_MODE="responses"
+```
+
 如果已经在 `.env` 或 shell 中设置了 `COMBOSCOPE_LLM_PROVIDER` 和 `LLM_MODEL`，运行命令可以省略 `--llm-provider` 和 `--model`，系统会按环境变量选择模型。
 
 LLM 请求默认会对临时网络、代理、超时以及 `429/500/502/503/504` 进行重试：

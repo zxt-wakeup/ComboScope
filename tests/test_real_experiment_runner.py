@@ -1037,6 +1037,87 @@ if __name__ == "__main__":
     return experiment
 
 
+def _glm_like_command_contract_experiment(root: Path) -> Path:
+    experiment = root / "glm_like_command_contract_exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "train_forecast.py").write_text(
+        """
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--experiment", choices=["baseline", "exp_02_tweedie"], default="baseline")
+    parser.add_argument("--enable_group_calibration", action="store_true", default=True)
+    parser.add_argument("--enable_peak_history_mean", action="store_true", default=True)
+    parser.add_argument("--trend_guardrail", choices=["none", "downtrend_clip"], default="none")
+    parser.add_argument("--rolling_windows", type=int, nargs="*", default=[3, 7])
+    args = parser.parse_args()
+    return apply_experiment_preset(args)
+
+
+def apply_experiment_preset(args: argparse.Namespace) -> argparse.Namespace:
+    if args.experiment == "baseline":
+        args.enable_group_calibration = False
+        args.enable_peak_history_mean = False
+        args.trend_guardrail = "none"
+        return args
+    args.enable_group_calibration = True
+    args.enable_peak_history_mean = True
+    args.trend_guardrail = "downtrend_clip"
+    return args
+
+
+def apply_group_calibration(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.enable_group_calibration else value
+
+
+def add_peak_history_mean(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.enable_peak_history_mean else value
+
+
+def apply_recent_trend_guardrail(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.trend_guardrail == "downtrend_clip" else value
+
+
+def run_online_pipeline(args: argparse.Namespace) -> None:
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    forecast = apply_group_calibration(50, args)
+    forecast = add_peak_history_mean(forecast, args)
+    forecast = apply_recent_trend_guardrail(forecast, args)
+    segment = (
+        f"group={args.enable_group_calibration};"
+        f"peak={args.enable_peak_history_mean};"
+        f"trend={args.trend_guardrail};"
+        f"windows={','.join(str(item) for item in args.rolling_windows)}"
+    )
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value", "segment"])
+        writer.writeheader()
+        writer.writerow({
+            "date": "2026-05-01",
+            "entity_id": "E001",
+            "actual_value": 100,
+            "forecast_value": forecast,
+            "segment": segment,
+        })
+
+
+if __name__ == "__main__":
+    run_online_pipeline(parse_args())
+""",
+        encoding="utf-8",
+    )
+    return experiment
+
+
 def _plan(trial_dir: Path) -> dict:
     return {
         "trial_id": trial_dir.name,
@@ -1644,12 +1725,7 @@ def test_real_runner_standardizes_generic_output_contract(tmp_path: Path) -> Non
     assert "replace_function" in codegen_prompt
     prompt_payload = yaml.safe_load(codegen_prompt)
     assert prompt_payload["prompt_budget"]["prompt_token_estimate"] <= real_runner.AGENT2_PROMPT_TOKEN_LIMIT
-    assert prompt_payload["accepted_edit_types"][:4] == [
-        "add_feature_column_in_function",
-        "insert_before_return",
-        "insert_after_line",
-        "replace_lines",
-    ]
+    assert prompt_payload["accepted_edit_types"] == real_runner.AGENT2_FIRST_PASS_EDIT_TYPES
     assert "context_pack" not in prompt_payload
     slices = {item["path"]: item for item in prompt_payload["source_slices"]["slices"]}
     assert "def main() -> int" in slices["train.py"]["source"]
@@ -2625,6 +2701,86 @@ def test_real_runner_repairs_missing_value_train_command_with_command_only_packa
     assert "missing value for --trend_guardrail" in status["agent2_train_command_contract_error_before_repair"]
 
 
+def test_real_runner_deterministically_repairs_glm_like_missing_guardrail_value(tmp_path: Path) -> None:
+    experiment = _glm_like_command_contract_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = {
+        **_plan(trial_dir),
+        "editable_files": [(trial_dir / "code" / "train.py").as_posix()],
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "calibration_guardrail_peak_history_wider_rolling_coordinated",
+                "feature_type": "rolling_stat",
+                "cli_args": [
+                    "--enable_group_calibration",
+                    "--enable_peak_history_mean",
+                    "--trend_guardrail",
+                ],
+                "field_sources": ["entity_id", "actual_value", "date"],
+                "construction": (
+                    "Coordinate group calibration, trend_guardrail, peak history mean, "
+                    "and wider rolling windows in one trial."
+                ),
+                "code_locations": ["src/train_forecast.py"],
+            }
+        ],
+        "source_entrypoint": "src/train_forecast.py",
+        "generated_train_path": (trial_dir / "code" / "train.py").as_posix(),
+    }
+    execution_plan = {
+        **_execution_plan(),
+        "source_entrypoint": "src/train_forecast.py",
+        "python_dependencies": [],
+        "train_command": [
+            "{python}",
+            "{train_py}",
+            "--output_dir",
+            "{real_output_dir}",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+            "--enable_group_calibration",
+            "--enable_peak_history_mean",
+            "--trend_guardrail",
+        ],
+    }
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        plan,
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["feature_application_success"] is True
+    assert status["agent2_train_command_repair_success"] is True
+    assert status["agent2_command_contract_status"] == "repaired"
+    trend_index = status["train_command"].index("--trend_guardrail")
+    assert status["train_command"][trend_index : trend_index + 2] == ["--trend_guardrail", "downtrend_clip"]
+    assert status["agent2_repaired_train_command"][trend_index : trend_index + 2] == [
+        "--trend_guardrail",
+        "downtrend_clip",
+    ]
+    assert "missing value for --trend_guardrail" in status["agent2_train_command_contract_error_before_repair"]
+
+    output_text = Path(status["raw_prediction_output_path"]).read_text(encoding="utf-8")
+    assert "group=True;peak=True;trend=downtrend_clip;windows=7,14,30" in output_text
+    assert ",95," in output_text
+    audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
+    assert audit["success"] is True
+    assert audit["features"][0]["cli_args"] == [
+        "--enable_group_calibration",
+        "--enable_peak_history_mean",
+        "--trend_guardrail",
+        "downtrend_clip",
+    ]
+
+
 def test_real_runner_repairs_explanatory_plan_cli_args_before_training(tmp_path: Path) -> None:
     experiment = _group_calibration_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -3067,7 +3223,7 @@ def main():
 
     feature = audit["features"][0]
     assert audit["success"] is False
-    assert feature["failure_category"] == "declared_feature_columns_missing"
+    assert feature["failure_category"] == "inactive_feature_gate"
     declared = feature["declared_feature_column_application"]
     assert all(item["constructed"] for item in declared["columns"])
     assert all(item["activation"]["active"] is False for item in declared["columns"])
@@ -3122,7 +3278,8 @@ def test_real_runner_rejects_deterministic_dependency_patch_when_plan_cli_is_unw
     assert status["agent2_modified_files"] == []
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
     assert audit["success"] is False
-    assert audit["features"][0]["unparsed_cli_args"] == ["--rolling_windows_add_max"]
+    assert audit["features"][0]["unparsed_cli_args"] == []
+    assert audit["features"][0]["ignored_intent_cli_args"] == ["--rolling_windows_add_max"]
     util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
     assert 'functions=("mean", "std", "min", "max", "median", "sum")' not in util_text
 
@@ -3830,6 +3987,144 @@ def build_features(row: dict) -> dict:
     assert "95" in output
 
 
+def test_feature_audit_scopes_declared_cli_to_effective_train_command(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+from util import build_features
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir")
+    parser.add_argument("--rolling_windows", nargs="+", type=int, default=[7, 14, 30])
+    args = parser.parse_args()
+    return build_features(args)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(args):
+    features = {}
+    features["lifecycle_age_x_days_to_end"] = 1.0
+    features["rolling_stat_lifecycle_interaction"] = len(args.rolling_windows)
+    return features
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["util.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _lifecycle_interaction_plan(tmp_path / "trial_001")
+    plan["changes"][0]["feature_name"] = "lifecycle_and_trend_guardrail_bundle"
+    plan["changes"][0]["feature_type"] = "lifecycle_interaction"
+    plan["changes"][0]["audit_tokens"] = ["lifecycle", "rolling_stat_lifecycle_interaction"]
+    plan["changes"][0]["cli_args"] = [
+        "--rolling_windows",
+        "7",
+        "14",
+        "30",
+        "--lag_windows",
+        "1",
+        "3",
+        "7",
+        "--enable_recent_trend_guardrail",
+        "--enable_package_lifecycle_features",
+    ]
+
+    audit = _audit_feature_application(
+        plan,
+        code_dir,
+        wrapper,
+        train_command=[
+            sys.executable,
+            wrapper.as_posix(),
+            "--output_dir",
+            "out",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+        ],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is True
+    assert feature["effective_cli_args"] == ["--rolling_windows", "7", "14", "30"]
+    assert feature["ignored_intent_cli_args"] == [
+        "--lag_windows",
+        "--enable_recent_trend_guardrail",
+        "--enable_package_lifecycle_features",
+    ]
+    assert feature["unparsed_cli_args"] == []
+    assert any(item["kind"] != "cli_arg_consumed" for item in feature["evidence"])
+
+
+def test_feature_audit_requires_non_cli_evidence_for_ignored_declared_cli(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir")
+    parser.add_argument("--rolling_windows", nargs="+", type=int, default=[7, 14, 30])
+    args = parser.parse_args()
+    return args.rolling_windows
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _lifecycle_interaction_plan(tmp_path / "trial_001")
+    plan["changes"][0]["feature_name"] = "lifecycle_and_trend_guardrail_bundle"
+    plan["changes"][0]["feature_type"] = "lifecycle_interaction"
+    plan["changes"][0]["cli_args"] = [
+        "--rolling_windows",
+        "7",
+        "14",
+        "30",
+        "--lag_windows",
+        "1",
+        "3",
+        "7",
+        "--enable_recent_trend_guardrail",
+    ]
+
+    audit = _audit_feature_application(
+        plan,
+        code_dir,
+        wrapper,
+        train_command=[
+            sys.executable,
+            wrapper.as_posix(),
+            "--output_dir",
+            "out",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+        ],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["unparsed_cli_args"] == []
+    assert feature["ignored_intent_cli_args"] == ["--lag_windows", "--enable_recent_trend_guardrail"]
+    assert "no non-CLI executable feature evidence" in feature["failure_reason"]
+
+
 def test_real_runner_records_audit_failure_without_blocking_successful_backtest(tmp_path: Path) -> None:
     experiment = _feature_builder_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -3921,6 +4216,96 @@ def test_real_runner_blocks_trial05_style_dependency_cli_noop_before_training(tm
     assert "backtest_attempt" not in train_log
     repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
     assert "Pass args=args" in repair_prompt or "pass args=args" in repair_prompt
+
+
+def test_real_runner_blocks_trial06_style_inactive_lifecycle_helper_before_training(tmp_path: Path) -> None:
+    experiment = _lifecycle_interaction_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    replacement_main = """
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--enable_package_activity_features", action="store_true", default=False)
+    args = parser.parse_args()
+    df = pd.DataFrame({
+        "entity_id": ["E001"],
+        "date": pd.to_datetime(["2026-05-04"]),
+        "actual_value": [100],
+        "package_age_days": [5],
+        "days_to_end": [10],
+        "combo_for_psnnum": ["A"],
+    })
+    if args.enable_package_activity_features:
+        df = add_enhanced_lifecycle_features(df, args)
+    feat_df, feature_cols, _ = build_features(df, "actual_value", "date", ["entity_id"], [], [])
+    has_lifecycle = "days_since_last_sale" in feature_cols and "days_since_first_appearance" in feature_cols and "is_dead" in feature_cols
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value"])
+        writer.writeheader()
+        writer.writerow({"date": "2026-05-04", "entity_id": "E001", "actual_value": 100, "forecast_value": 95 if has_lifecycle else 50})
+    return 0
+"""
+    helper_code = """
+def add_enhanced_lifecycle_features(df: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
+    df = df.copy()
+    df["days_since_last_sale"] = 90
+    df["days_since_first_appearance"] = 30
+    df["is_dead"] = (df["days_since_last_sale"] > 14).astype(int)
+    return df
+"""
+    edit = _edit_package(
+        [
+            {
+                "path": "train.py",
+                "type": "replace_function",
+                "function": "main",
+                "content": replacement_main,
+            },
+            {
+                "path": "train.py",
+                "type": "append_module_code",
+                "content": helper_code,
+            },
+        ],
+        ["lifecycle helper added but left behind a disabled feature gate"],
+    )
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: main\n",
+            edit,
+            edit,
+            edit,
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _declared_lifecycle_death_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_lifecycle_interaction_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["feature_application_success"] is False
+    assert "inactive_feature_gate" in status["agent2_failure_categories"]
+    train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
+    assert "backtest_attempt" not in train_log
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert "inactive_feature_gate" in record["failure_categories"]
+    assert any(item["category"] == "inactive_feature_gate" for item in record["normalized_rejections"])
+    assert any(
+        item.get("category") == "inactive_feature_gate"
+        for entry in record["repair_guidance_history"]
+        for item in entry.get("normalized_rejections", [])
+    )
+    assert any("inactive" in item.lower() or "activate" in item.lower() for item in record["required_corrections"])
+    repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
+    assert "inactive" in repair_prompt.lower() or "activate" in repair_prompt.lower()
 
 
 def test_real_runner_classifies_invalid_agent2_edit_type(tmp_path: Path) -> None:

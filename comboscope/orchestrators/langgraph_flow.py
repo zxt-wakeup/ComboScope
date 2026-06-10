@@ -725,8 +725,9 @@ def _complete_llm_yaml_mapping(
         kwargs["max_tokens"] = max_tokens
     if timeout is not None:
         kwargs["timeout"] = timeout
-    if stream:
-        kwargs["stream"] = True
+    # YAML contracts must be parsed as one complete document. Keep them non-streaming
+    # so provider-specific streaming event shapes cannot duplicate or splice text.
+    _ = stream
     system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
     result = client.complete_with_usage(system_prompt, prompt, **kwargs)
     if not result.success or not result.content:
@@ -758,8 +759,9 @@ def _complete_llm_yaml_mapping_with_repair(
         kwargs["max_tokens"] = max_tokens
     if timeout is not None:
         kwargs["timeout"] = timeout
-    if stream:
-        kwargs["stream"] = True
+    # YAML contracts must be parsed as one complete document. Keep them non-streaming
+    # so provider-specific streaming event shapes cannot duplicate or splice text.
+    _ = stream
     system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
     result = client.complete_with_usage(system_prompt, prompt, **kwargs)
     if not result.success or not result.content:
